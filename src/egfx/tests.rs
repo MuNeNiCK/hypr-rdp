@@ -1574,16 +1574,16 @@ fn preferred_capabilities_keep_v10_auto_and_avc420_fallback() {
         auto_caps,
         vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::empty(),
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::empty(),
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED,
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::empty(),
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
             },
         ]
     );
@@ -1593,16 +1593,16 @@ fn preferred_capabilities_keep_v10_auto_and_avc420_fallback() {
         clearcodec_caps,
         vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::empty()
+                flags: CapabilitiesV107Flags::SMALL_CACHE
             },
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::empty()
+                flags: CapabilitiesV10Flags::SMALL_CACHE
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::empty()
+                flags: CapabilitiesV81Flags::SMALL_CACHE
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::empty()
+                flags: CapabilitiesV8Flags::SMALL_CACHE
             },
         ]
     );
@@ -1610,7 +1610,7 @@ fn preferred_capabilities_keep_v10_auto_and_avc420_fallback() {
     let avc444_caps = preferred_capabilities_for_policy(EgfxCodecPolicy::Avc444);
     assert!(matches!(
         avc444_caps.first(),
-        Some(CapabilitySet::V10_7 { flags }) if flags.is_empty()
+        Some(CapabilitySet::V10_7 { flags }) if *flags == CapabilitiesV107Flags::SMALL_CACHE
     ));
     assert!(avc444_caps.iter().any(|cap| matches!(
         cap,

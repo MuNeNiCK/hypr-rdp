@@ -61,44 +61,44 @@ pub(super) fn preferred_capabilities_for_policy(
         // local send policy selects it even if the confirm still permits AVC.
         EgfxCodecPolicy::ClearCodec => vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::empty(),
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::empty(),
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::empty(),
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::empty(),
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
             },
         ],
         EgfxCodecPolicy::Auto | EgfxCodecPolicy::Avc420 => vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::empty(),
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::empty(),
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED,
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::empty(),
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
             },
         ],
         EgfxCodecPolicy::Avc444 => vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::empty(),
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::empty(),
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED,
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::empty(),
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
             },
         ],
     }
