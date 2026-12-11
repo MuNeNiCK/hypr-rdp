@@ -1,3 +1,4 @@
+mod config_reload;
 mod damage;
 #[cfg(feature = "vaapi")]
 pub mod dmabuf;
@@ -7,7 +8,7 @@ mod session_memory;
 mod wayland;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -66,11 +67,18 @@ struct HyprDisplayInner {
     /// Startup geometry a managed headless output returns to once its session
     /// ends. `None` for a physical output, which hypr-rdp never resizes.
     idle_resolution: Option<(u32, u32)>,
+    /// Re-applies the managed headless monitor rule after Hyprland config
+    /// reloads. `None` for physical outputs and unit-test fixtures.
+    reload_watcher: Option<config_reload::ManagedHeadlessReloadWatcher>,
 }
 
 impl HyprDisplayInner {
-    /// Explicit shutdown: stop capture thread → join → remove headless output.
+    /// Explicit shutdown: stop watcher and capture thread → join → remove headless output.
     fn shutdown(&mut self) {
+        self.closed = true;
+        if let Some(mut watcher) = self.reload_watcher.take() {
+            watcher.join();
+        }
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.capture_handle.take() {
             let _ = handle.join();
@@ -213,12 +221,21 @@ impl HyprDisplayHandle {
     }
 
     pub async fn shutdown(&self) {
-        let gate = {
+        let (gate, watcher) = {
             let mut inner = self.inner.lock().await;
             inner.closed = true;
             inner.stop_flag.store(true, Ordering::Release);
-            Arc::clone(&inner.resize_gate)
+            let watcher = inner.reload_watcher.take();
+            if let Some(watcher) = &watcher {
+                watcher.request_shutdown();
+            }
+            (Arc::clone(&inner.resize_gate), watcher)
         };
+        // Join the reload watcher before acquiring `resize_gate` so an
+        // in-flight reapplication finishes without deadlocking shutdown.
+        if let Some(mut watcher) = watcher {
+            let _ = tokio::task::spawn_blocking(move || watcher.join()).await;
+        }
         let permit = gate.lock_owned().await;
         let lease = Arc::clone(&self.inner);
         let _ = tokio::task::spawn_blocking(move || {
@@ -227,6 +244,83 @@ impl HyprDisplayHandle {
         })
         .await;
     }
+}
+
+/// Re-apply the current managed headless output's monitor rule after a
+/// Hyprland config reload, without emitting a client resize or resetting EGFX.
+///
+/// Serializes on `resize_gate`, releases the `inner` lock across blocking IPC,
+/// marks `output_size_unconfirmed` before mutating Hyprland, and refreshes the
+/// 1:1 input layout only after both IPC and layout preparation succeed.
+/// Returns `false` once the display is closed, dropped, or physical so the
+/// watcher can exit.
+fn reapply_managed_headless_after_reload_with(
+    inner_weak: &Weak<Mutex<HyprDisplayInner>>,
+    mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
+    mut prepare_layout: impl FnMut(&str, (u32, u32)) -> Result<PreparedOutputLayout>,
+) -> bool {
+    let Some(inner_arc) = inner_weak.upgrade() else {
+        return false;
+    };
+    let gate = {
+        let inner = inner_arc.blocking_lock();
+        if inner.closed || inner.output.is_some() {
+            return false;
+        }
+        Arc::clone(&inner.resize_gate)
+    };
+    let _permit = gate.blocking_lock();
+    let (output_name, width, height, scale) = {
+        let mut inner = inner_arc.blocking_lock();
+        if inner.closed || inner.output.is_some() {
+            return false;
+        }
+        inner.output_size_unconfirmed = true;
+        (
+            inner.output_name.clone(),
+            inner.resolution.0,
+            inner.resolution.1,
+            inner.headless_scale,
+        )
+    };
+    if let Err(error) = resize_headless(&output_name, width, height, scale) {
+        tracing::warn!(
+            output = %output_name,
+            width,
+            height,
+            scale,
+            %error,
+            "Failed to re-apply managed headless output after Hyprland config reload"
+        );
+        return true;
+    }
+    let prepared = match prepare_layout(&output_name, (width, height)) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::warn!(
+                output = %output_name,
+                width,
+                height,
+                %error,
+                "Failed to refresh input layout after Hyprland config reload"
+            );
+            return true;
+        }
+    };
+    let mut inner = inner_arc.blocking_lock();
+    if inner.closed {
+        return false;
+    }
+    inner.output_layout.apply_prepared(prepared);
+    inner.output_size_unconfirmed = false;
+    tracing::info!(
+        output = %output_name,
+        width,
+        height,
+        scale,
+        "Re-applied managed headless output after Hyprland config reload"
+    );
+    true
 }
 
 fn resize_headless_output(output_name: &str, width: u32, height: u32, scale: f64) -> Result<()> {
@@ -631,7 +725,8 @@ impl HyprDisplay {
 
         // A managed headless output starts at the configured presentation; a
         // physical output is never resized by hypr-rdp.
-        let idle_resolution = output.is_none().then_some(presentation_resolution);
+        let is_managed_headless = output.is_none();
+        let idle_resolution = is_managed_headless.then_some(presentation_resolution);
         let inner = Arc::new(Mutex::new(HyprDisplayInner {
             width: presentation_resolution.0 as u16,
             height: presentation_resolution.1 as u16,
@@ -658,7 +753,20 @@ impl HyprDisplay {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution,
+            reload_watcher: None,
         }));
+
+        if is_managed_headless {
+            let inner_weak = Arc::downgrade(&inner);
+            let watcher = config_reload::ManagedHeadlessReloadWatcher::spawn(move || {
+                reapply_managed_headless_after_reload_with(
+                    &inner_weak,
+                    resize_headless_output,
+                    SharedOutputLayout::prepare_from_output_with_presentation,
+                )
+            })?;
+            inner.lock().await.reload_watcher = Some(watcher);
+        }
 
         let dims = (
             presentation_resolution.0 as u16,
@@ -1194,6 +1302,7 @@ mod output_downscaling {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution: None,
+            reload_watcher: None,
         };
 
         (
@@ -1778,6 +1887,7 @@ mod managed_headless_resize {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution: Some(resolution),
+            reload_watcher: None,
         }
     }
 
@@ -2854,6 +2964,266 @@ mod managed_headless_resize {
                 None
             ),
             None
+        );
+    }
+
+    #[test]
+    fn managed_headless_config_reload_reapplies_session_size_scale_and_identity_layout() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut inner = headless_inner_for_resize_test_with_tx((3774, 2138), tx);
+        inner.headless_scale = 2.0;
+        // Simulate Hyprland resetting the managed output to 1920x1080 and
+        // capture refreshing source dimensions to 1920x1080 while keeping the
+        // 3774x2138 client presentation.
+        inner
+            .output_layout
+            .update_snapshot_for_test("HEADLESS-1", 1920, 1080, 1920, 1080, 0, 0, (3774, 2138))
+            .expect("simulated reload drift snapshot");
+        assert!(
+            !inner
+                .output_layout
+                .snapshot()
+                .expect("snapshot")
+                .presentation_geometry
+                .is_identity(),
+            "precondition: reload left non-identity upscaled geometry"
+        );
+
+        let inner = Arc::new(Mutex::new(inner));
+        let log: ResizeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let keep_running = reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            recording_resize(&log),
+            prepare_headless_layout_for_test,
+        );
+
+        assert!(keep_running);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".into(), 3774, 2138, 2.0)]
+        );
+        let locked = inner.blocking_lock();
+        assert!(!locked.output_size_unconfirmed);
+        let snapshot = locked.output_layout.snapshot().expect("refreshed snapshot");
+        assert!(snapshot.presentation_geometry.is_identity());
+        assert_eq!((snapshot.output_w, snapshot.output_h), (3774, 2138));
+        assert!(
+            rx.try_recv().is_err(),
+            "re-applying unchanged presentation size must not emit DisplayUpdate::Resize"
+        );
+    }
+
+    #[test]
+    fn managed_headless_config_reload_also_reapplies_fixed_resolution_output() {
+        let mut inner = headless_inner_for_resize_test((2560, 1440));
+        inner.headless_scale = 1.5;
+        inner.resolution_fixed = true;
+        let inner = Arc::new(Mutex::new(inner));
+        let log: ResizeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let keep_running = reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            recording_resize(&log),
+            prepare_headless_layout_for_test,
+        );
+
+        assert!(keep_running);
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".into(), 2560, 1440, 1.5)]
+        );
+    }
+
+    #[test]
+    fn physical_output_ignores_config_reload_reapplication() {
+        let mut inner = headless_inner_for_resize_test((2560, 1440));
+        inner.output = Some("DP-1".into());
+        inner.output_name = "DP-1".into();
+        inner.idle_resolution = None;
+        let inner = Arc::new(Mutex::new(inner));
+
+        let keep_running = reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            |_name, _w, _h, _scale| panic!("physical output must never be resized on reload"),
+            |_name, _size| panic!("physical output layout must not be refreshed by reload watcher"),
+        );
+
+        assert!(!keep_running);
+    }
+
+    #[test]
+    fn config_reload_serializes_with_resize_gate_and_does_not_hold_display_lock_during_ipc() {
+        let mut inner = headless_inner_for_resize_test((1920, 1080));
+        inner.headless_scale = 2.0;
+        let gate = Arc::clone(&inner.resize_gate);
+        let inner = Arc::new(Mutex::new(inner));
+
+        let permit = gate.blocking_lock();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let log: ResizeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_for_thread = Arc::clone(&log);
+        let inner_weak = Arc::downgrade(&inner);
+        let inner_for_probe = Arc::clone(&inner);
+
+        let worker = std::thread::spawn(move || {
+            reapply_managed_headless_after_reload_with(
+                &inner_weak,
+                move |name, width, height, scale| {
+                    // Display lock must not be held across blocking IPC.
+                    assert!(
+                        inner_for_probe.try_lock().is_ok(),
+                        "HyprDisplayInner lock must not be held during reload IPC"
+                    );
+                    log_for_thread
+                        .lock()
+                        .unwrap()
+                        .push((name.to_owned(), width, height, scale));
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                },
+                prepare_headless_layout_for_test,
+            )
+        });
+
+        // While resize_gate is held, reload must wait rather than racing IPC.
+        assert!(
+            entered_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "reload IPC ran before resize_gate was released"
+        );
+
+        // Simulate the in-flight resize committing a new session resolution
+        // before releasing the gate.
+        {
+            let mut locked = inner.blocking_lock();
+            locked.resolution = (2560, 1440);
+            locked.width = 2560;
+            locked.height = 1440;
+        }
+        drop(permit);
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reload entered IPC once resize_gate was released");
+        release_tx.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".into(), 2560, 1440, 2.0)]
+        );
+    }
+
+    #[test]
+    fn config_reload_failure_retains_unconfirmed_state_and_keeps_watcher_alive() {
+        let inner = Arc::new(Mutex::new(headless_inner_for_resize_test((2560, 1440))));
+
+        let keep_after_resize_err = reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            |_name, _w, _h, _scale| anyhow::bail!("hyprctl timeout"),
+            |_name, _size| panic!("layout prep must not run after resize failure"),
+        );
+        assert!(keep_after_resize_err);
+        assert!(inner.blocking_lock().output_size_unconfirmed);
+
+        let keep_after_layout_err = reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            |_name, _w, _h, _scale| Ok(()),
+            |_name, _size| anyhow::bail!("monitors json failed"),
+        );
+        assert!(keep_after_layout_err);
+        assert!(inner.blocking_lock().output_size_unconfirmed);
+    }
+
+    #[test]
+    fn config_reload_skips_closed_or_dropped_display() {
+        let mut inner = headless_inner_for_resize_test((2560, 1440));
+        inner.closed = true;
+        let inner = Arc::new(Mutex::new(inner));
+
+        assert!(!reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            |_name, _w, _h, _scale| panic!("closed display must not run reload IPC"),
+            |_name, _size| panic!("closed display must not refresh layout"),
+        ));
+
+        let weak = Arc::downgrade(&inner);
+        drop(inner);
+        assert!(!reapply_managed_headless_after_reload_with(
+            &weak,
+            |_name, _w, _h, _scale| panic!("dropped display must not run reload IPC"),
+            |_name, _size| panic!("dropped display must not refresh layout"),
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_in_flight_config_reload_watcher_without_deadlocking() {
+        let (handle, _rx) = headless_handle_after_session((1920, 1080), (2560, 1440), 2.0);
+        // Simulate drifted layout so we can prove shutdown prevents stale
+        // layout publication after `closed = true`.
+        handle
+            .inner
+            .lock()
+            .await
+            .output_layout
+            .update_snapshot_for_test("HEADLESS-1", 1920, 1080, 1920, 1080, 0, 0, (2560, 1440))
+            .expect("drifted layout");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let watcher_shutdown = Arc::new(AtomicBool::new(false));
+        let inner_weak = Arc::downgrade(&handle.inner);
+
+        let watcher_thread = std::thread::spawn(move || {
+            let keep = reapply_managed_headless_after_reload_with(
+                &inner_weak,
+                move |_name, _w, _h, _scale| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                },
+                prepare_headless_layout_for_test,
+            );
+            assert!(
+                !keep,
+                "watcher must observe closed state once shutdown begins"
+            );
+        });
+
+        handle.inner.lock().await.reload_watcher = Some(
+            config_reload::ManagedHeadlessReloadWatcher::from_parts_for_test(
+                watcher_shutdown,
+                watcher_thread,
+            ),
+        );
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher entered in-flight reload IPC while holding resize_gate");
+
+        let shutdown_task = {
+            let handle = handle.clone();
+            tokio::spawn(async move { handle.shutdown().await })
+        };
+
+        // Release the in-flight IPC slightly after shutdown begins; shutdown
+        // must join the watcher cleanly without deadlocking on resize_gate.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), shutdown_task)
+            .await
+            .expect("shutdown must not deadlock with in-flight reload watcher")
+            .expect("shutdown task finished cleanly");
+
+        let locked = handle.inner.lock().await;
+        assert!(locked.closed);
+        assert!(locked.reload_watcher.is_none());
+        let snapshot = locked.output_layout.snapshot().expect("snapshot remains");
+        assert_eq!(
+            (snapshot.output_w, snapshot.output_h),
+            (1920, 1080),
+            "closed display must not publish a stale reload layout"
         );
     }
 }
