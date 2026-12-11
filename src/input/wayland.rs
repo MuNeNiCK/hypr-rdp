@@ -219,19 +219,26 @@ fn emit_mouse_event(
                 sink,
                 t,
                 0,
-                i32::from(value),
+                i64::from(value) * AINPUT_WHEEL_SCALE,
                 scroll_residual_h,
                 scroll_residual_v,
             );
         }
         MouseEvent::Scroll { x, y } => {
-            emit_scroll_event(sink, t, x, y, scroll_residual_h, scroll_residual_v);
+            emit_scroll_event(
+                sink,
+                t,
+                i64::from(x),
+                i64::from(y),
+                scroll_residual_h,
+                scroll_residual_v,
+            );
         }
         MouseEvent::HorizontalScroll { value } => {
             emit_scroll_event(
                 sink,
                 t,
-                i32::from(value),
+                i64::from(value) * AINPUT_WHEEL_SCALE,
                 0,
                 scroll_residual_h,
                 scroll_residual_v,
@@ -268,30 +275,41 @@ fn button_state(pressed: bool) -> ButtonState {
     }
 }
 
+/// Scale factor for `FreeRDP::Advanced::Input` (`ainput`) wheel deltas.
+///
+/// FreeRDP's `freerdp_client_send_wheel_event` multiplies signed RDP wheel
+/// rotation units (120 per standard detent) by `0x10000` (16.16 fixed-point)
+/// before transmitting `AINPUT_FLAGS_WHEEL`, and `ironrdp-server` forwards
+/// `ainput::MousePdu::{x, y}` verbatim into `MouseEvent::Scroll { x, y }`.
+const AINPUT_WHEEL_SCALE: i64 = 0x10000;
+
+/// One standard wheel detent (120 RDP wheel units) in 16.16 fixed-point units.
+const DETENT_FIXED_UNITS: i64 = 120 * AINPUT_WHEEL_SCALE;
+
 fn emit_scroll_event(
     sink: &impl ScrollRequestSink,
     time: u32,
-    horizontal_units: i32,
-    vertical_units: i32,
+    horizontal_fixed: i64,
+    vertical_fixed: i64,
     horizontal_residual: &mut i64,
     vertical_residual: &mut i64,
 ) {
     sink.axis_source(AxisSource::Wheel);
-    if vertical_units != 0 {
+    if vertical_fixed != 0 {
         emit_scroll_axis(
             sink,
             time,
             Axis::VerticalScroll,
-            vertical_units,
+            vertical_fixed,
             vertical_residual,
         );
     }
-    if horizontal_units != 0 {
+    if horizontal_fixed != 0 {
         emit_scroll_axis(
             sink,
             time,
             Axis::HorizontalScroll,
-            horizontal_units,
+            horizontal_fixed,
             horizontal_residual,
         );
     }
@@ -302,14 +320,14 @@ fn emit_scroll_axis(
     sink: &impl ScrollRequestSink,
     time: u32,
     axis: Axis,
-    delta_units: i32,
+    delta_fixed: i64,
     residual: &mut i64,
 ) {
     // RDP and Wayland disagree about the vertical axis and agree about the
     // horizontal one, so only one of them is turned around. See
     // `scroll_axis_step`.
     let invert = matches!(axis, Axis::VerticalScroll);
-    let (continuous, discrete) = scroll_axis_step(residual, delta_units, invert);
+    let (continuous, discrete) = scroll_axis_step(residual, delta_fixed, invert);
     if discrete == 0 {
         sink.axis(time, axis, continuous);
     } else {
@@ -317,24 +335,24 @@ fn emit_scroll_axis(
     }
 }
 
-/// Convert integer RDP wheel units into Wayland continuous motion and whole
-/// detents. Keeping the remainder in RDP units avoids floating-point drift at
-/// the 120-unit detent boundary.
+/// Convert 16.16 fixed-point RDP wheel units (`DETENT_FIXED_UNITS` = 120 ×
+/// `0x10000` per detent) into Wayland continuous motion and whole detents.
+/// Keeping the remainder in fixed-point units avoids floating-point drift at
+/// the detent boundary and preserves full sub-unit `ainput` precision.
 ///
 /// `invert` turns the axis around. RDP counts a wheel rotated forward and a
 /// wheel rotated right as positive, while libinput documents its own positive
 /// direction as "down or right", so the two agree horizontally and disagree
 /// vertically. The remainder is kept in RDP units either way, so accumulation
 /// is unaffected by the sign.
-fn scroll_axis_step(residual: &mut i64, delta_units: i32, invert: bool) -> (f64, i32) {
+fn scroll_axis_step(residual: &mut i64, delta_fixed: i64, invert: bool) -> (f64, i32) {
     let sign = if invert { -1.0 } else { 1.0 };
-    let continuous = sign * (f64::from(delta_units) / 120.0) * 15.0;
-    let accumulated = *residual + i64::from(delta_units);
-    let detents = accumulated / 120;
-    *residual = accumulated % 120;
+    let continuous = sign * (delta_fixed as f64 / DETENT_FIXED_UNITS as f64) * 15.0;
+    let accumulated = *residual + delta_fixed;
+    let detents = accumulated / DETENT_FIXED_UNITS;
+    *residual = accumulated % DETENT_FIXED_UNITS;
     let detents = if invert { -detents } else { detents };
-    let wayland_discrete =
-        i32::try_from(detents).expect("i32 wheel delta produces i32 detent count");
+    let wayland_discrete = i32::try_from(detents).expect("wheel delta produces i32 detent count");
     (continuous, wayland_discrete)
 }
 
@@ -1107,16 +1125,28 @@ mod tests {
         let mut vertical = 0;
         let mut horizontal = 0;
 
-        assert_eq!(scroll_axis_step(&mut vertical, 120, true), (-15.0, -1));
-        assert_eq!(scroll_axis_step(&mut horizontal, 120, false), (15.0, 1));
+        assert_eq!(
+            scroll_axis_step(&mut vertical, 120 * AINPUT_WHEEL_SCALE, true),
+            (-15.0, -1)
+        );
+        assert_eq!(
+            scroll_axis_step(&mut horizontal, 120 * AINPUT_WHEEL_SCALE, false),
+            (15.0, 1)
+        );
     }
 
     #[test]
     fn scroll_full_detent_reports_a_discrete_step() {
         let mut residual = 0;
 
-        assert_eq!(scroll_axis_step(&mut residual, 120, true), (-15.0, -1));
-        assert_eq!(scroll_axis_step(&mut residual, -120, true), (15.0, 1));
+        assert_eq!(
+            scroll_axis_step(&mut residual, 120 * AINPUT_WHEEL_SCALE, true),
+            (-15.0, -1)
+        );
+        assert_eq!(
+            scroll_axis_step(&mut residual, -120 * AINPUT_WHEEL_SCALE, true),
+            (15.0, 1)
+        );
         assert_eq!(residual, 0);
     }
 
@@ -1128,7 +1158,8 @@ mod tests {
         let mut discrete_total = 0;
         let mut continuous_total = 0.0;
         for _ in 0..12 {
-            let (continuous, discrete) = scroll_axis_step(&mut residual, 10, true);
+            let (continuous, discrete) =
+                scroll_axis_step(&mut residual, 10 * AINPUT_WHEEL_SCALE, true);
             continuous_total += continuous;
             discrete_total += discrete;
         }
@@ -1142,8 +1173,14 @@ mod tests {
     fn scroll_direction_change_cancels_the_residual() {
         let mut residual = 0;
 
-        assert_eq!(scroll_axis_step(&mut residual, 60, true).1, 0);
-        assert_eq!(scroll_axis_step(&mut residual, -60, true).1, 0);
+        assert_eq!(
+            scroll_axis_step(&mut residual, 60 * AINPUT_WHEEL_SCALE, true).1,
+            0
+        );
+        assert_eq!(
+            scroll_axis_step(&mut residual, -60 * AINPUT_WHEEL_SCALE, true).1,
+            0
+        );
         assert_eq!(residual, 0);
     }
 
@@ -1151,10 +1188,11 @@ mod tests {
     fn scroll_oversized_delta_reports_multiple_detents_and_keeps_remainder() {
         let mut residual = 0;
 
-        let (continuous, discrete) = scroll_axis_step(&mut residual, 250, true);
+        let (continuous, discrete) =
+            scroll_axis_step(&mut residual, 250 * AINPUT_WHEEL_SCALE, true);
         assert_eq!(discrete, -2);
         assert!((continuous - -31.25).abs() < 1e-9);
-        assert_eq!(residual, 10);
+        assert_eq!(residual, 10 * AINPUT_WHEEL_SCALE);
     }
 
     #[derive(Debug, PartialEq)]
@@ -1203,8 +1241,8 @@ mod tests {
         emit_scroll_event(
             &sink,
             42,
-            120,
-            10,
+            120 * AINPUT_WHEEL_SCALE,
+            10 * AINPUT_WHEEL_SCALE,
             &mut horizontal_residual,
             &mut vertical_residual,
         );
@@ -1219,7 +1257,7 @@ mod tests {
             ]
         );
         assert_eq!(horizontal_residual, 0);
-        assert_eq!(vertical_residual, 10);
+        assert_eq!(vertical_residual, 10 * AINPUT_WHEEL_SCALE);
     }
 
     #[test]
@@ -1233,7 +1271,7 @@ mod tests {
                 &sink,
                 time,
                 0,
-                10,
+                10 * AINPUT_WHEEL_SCALE,
                 &mut horizontal_residual,
                 &mut vertical_residual,
             );
@@ -1561,7 +1599,16 @@ mod tests {
     fn two_axis_scroll_sends_each_axis_the_units_it_was_given() {
         let sink = RecordingPointerSink::default();
 
-        assert!(emit_one(&sink, MouseEvent::Scroll { x: 120, y: 240 }));
+        // `MouseEvent::Scroll` carries `ainput` 16.16 fixed-point RDP wheel units
+        // (120 * 0x10000 per standard detent).
+        let scale = AINPUT_WHEEL_SCALE as i32;
+        assert!(emit_one(
+            &sink,
+            MouseEvent::Scroll {
+                x: 120 * scale,
+                y: 240 * scale,
+            }
+        ));
 
         // Vertical is inverted (RDP forward = up, Wayland positive = down);
         // horizontal is not (both agree right is positive).
@@ -1574,6 +1621,217 @@ mod tests {
                 RecordedPointerRequest::Frame,
             ]
         );
+    }
+
+    #[test]
+    fn ainput_fractional_and_detent_wheel_deltas_scale_without_overflow() {
+        // FreeRDP's `freerdp_client_send_wheel_event` multiplies signed RDP
+        // wheel units by 0x10000. Verify ±12, ±60, ±120, ±240 on both axes.
+        let scale = AINPUT_WHEEL_SCALE as i32;
+        let cases: &[(i32, f64, i32)] = &[
+            (12, 1.5, 0),
+            (-12, -1.5, 0),
+            (60, 7.5, 0),
+            (-60, -7.5, 0),
+            (120, 15.0, 1),
+            (-120, -15.0, -1),
+            (240, 30.0, 2),
+            (-240, -30.0, -2),
+        ];
+
+        for &(units, expected_h, expected_h_discrete) in cases {
+            // Vertical axis (inverted relative to RDP sign)
+            let sink = RecordingPointerSink::default();
+            assert!(emit_one(
+                &sink,
+                MouseEvent::Scroll {
+                    x: 0,
+                    y: units * scale,
+                }
+            ));
+            let expected_v = -expected_h;
+            let expected_v_discrete = -expected_h_discrete;
+            let expected_req = if expected_v_discrete == 0 {
+                RecordedPointerRequest::Axis(7, Axis::VerticalScroll, expected_v)
+            } else {
+                RecordedPointerRequest::Discrete(
+                    7,
+                    Axis::VerticalScroll,
+                    expected_v,
+                    expected_v_discrete,
+                )
+            };
+            assert_eq!(
+                *sink.0.borrow(),
+                [
+                    RecordedPointerRequest::Source(AxisSource::Wheel),
+                    expected_req,
+                    RecordedPointerRequest::Frame,
+                ],
+                "vertical ainput units={units}"
+            );
+
+            // Horizontal axis (same sign as RDP)
+            let sink = RecordingPointerSink::default();
+            assert!(emit_one(
+                &sink,
+                MouseEvent::Scroll {
+                    x: units * scale,
+                    y: 0,
+                }
+            ));
+            let expected_req = if expected_h_discrete == 0 {
+                RecordedPointerRequest::Axis(7, Axis::HorizontalScroll, expected_h)
+            } else {
+                RecordedPointerRequest::Discrete(
+                    7,
+                    Axis::HorizontalScroll,
+                    expected_h,
+                    expected_h_discrete,
+                )
+            };
+            assert_eq!(
+                *sink.0.borrow(),
+                [
+                    RecordedPointerRequest::Source(AxisSource::Wheel),
+                    expected_req,
+                    RecordedPointerRequest::Frame,
+                ],
+                "horizontal ainput units={units}"
+            );
+        }
+    }
+
+    #[test]
+    fn classic_wheel_deltas_cover_positive_and_negative_steps() {
+        let cases: &[(i16, f64, i32)] = &[
+            (12, 1.5, 0),
+            (-12, -1.5, 0),
+            (60, 7.5, 0),
+            (-60, -7.5, 0),
+            (120, 15.0, 1),
+            (-120, -15.0, -1),
+            (240, 30.0, 2),
+            (-240, -30.0, -2),
+        ];
+
+        for &(units, expected_h, expected_h_discrete) in cases {
+            let sink = RecordingPointerSink::default();
+            assert!(emit_one(&sink, MouseEvent::VerticalScroll { value: units }));
+            let expected_v = -expected_h;
+            let expected_v_discrete = -expected_h_discrete;
+            let expected_req = if expected_v_discrete == 0 {
+                RecordedPointerRequest::Axis(7, Axis::VerticalScroll, expected_v)
+            } else {
+                RecordedPointerRequest::Discrete(
+                    7,
+                    Axis::VerticalScroll,
+                    expected_v,
+                    expected_v_discrete,
+                )
+            };
+            assert_eq!(
+                *sink.0.borrow(),
+                [
+                    RecordedPointerRequest::Source(AxisSource::Wheel),
+                    expected_req,
+                    RecordedPointerRequest::Frame,
+                ],
+                "vertical classic units={units}"
+            );
+
+            let sink = RecordingPointerSink::default();
+            assert!(emit_one(
+                &sink,
+                MouseEvent::HorizontalScroll { value: units }
+            ));
+            let expected_req = if expected_h_discrete == 0 {
+                RecordedPointerRequest::Axis(7, Axis::HorizontalScroll, expected_h)
+            } else {
+                RecordedPointerRequest::Discrete(
+                    7,
+                    Axis::HorizontalScroll,
+                    expected_h,
+                    expected_h_discrete,
+                )
+            };
+            assert_eq!(
+                *sink.0.borrow(),
+                [
+                    RecordedPointerRequest::Source(AxisSource::Wheel),
+                    expected_req,
+                    RecordedPointerRequest::Frame,
+                ],
+                "horizontal classic units={units}"
+            );
+        }
+    }
+
+    #[test]
+    fn ainput_twelve_unit_trackpad_packets_accumulate_to_one_detent_not_thousands() {
+        // Reproduces macOS sdl-freerdp3 sending 12-unit packets over ainput
+        // (12 * 0x10000 = 786_432 per packet). Ten packets must emit 9 pure
+        // continuous axis events of ±1.5 px and 1 discrete detent on the 10th.
+        let scale = AINPUT_WHEEL_SCALE as i32;
+        let layout = || Some(layout_snapshot((3840, 2160), (1920, 1080)));
+
+        for &(units, expected_cont, expected_disc) in &[(12, -1.5, -1), (-12, 1.5, 1)] {
+            let sink = RecordingPointerSink::default();
+            let mut horizontal_residual = 0;
+            let mut vertical_residual = 0;
+
+            for t in 0..10 {
+                emit_mouse_event(
+                    &sink,
+                    layout,
+                    t,
+                    MouseEvent::Scroll {
+                        x: 0,
+                        y: units * scale,
+                    },
+                    &mut horizontal_residual,
+                    &mut vertical_residual,
+                );
+            }
+
+            let calls = sink.0.borrow();
+            let axis_count = calls
+                .iter()
+                .filter(|c| matches!(c, RecordedPointerRequest::Axis(_, Axis::VerticalScroll, v) if (*v - expected_cont).abs() < 1e-9))
+                .count();
+            let discrete_calls: Vec<_> = calls
+                .iter()
+                .filter(|c| matches!(c, RecordedPointerRequest::Discrete(..)))
+                .collect();
+
+            assert_eq!(axis_count, 9, "first 9 packets must be continuous-only");
+            assert_eq!(
+                discrete_calls,
+                vec![&RecordedPointerRequest::Discrete(
+                    9,
+                    Axis::VerticalScroll,
+                    expected_cont,
+                    expected_disc
+                )]
+            );
+            assert_eq!(vertical_residual, 0);
+        }
+    }
+
+    #[test]
+    fn ainput_sub_unit_fixed_point_deltas_preserve_precision() {
+        // 0x8000 = 0.5 RDP units; 240 packets = 120 RDP units = 1 full detent.
+        let mut residual = 0;
+        let mut discrete_total = 0;
+        let mut continuous_total = 0.0;
+        for _ in 0..240 {
+            let (continuous, discrete) = scroll_axis_step(&mut residual, 0x8000, true);
+            continuous_total += continuous;
+            discrete_total += discrete;
+        }
+        assert_eq!(discrete_total, -1);
+        assert!((continuous_total - -15.0).abs() < 1e-9);
+        assert_eq!(residual, 0);
     }
 
     #[test]
@@ -1602,7 +1860,7 @@ mod tests {
 
         assert_eq!(
             (horizontal_residual, vertical_residual),
-            (60, 60),
+            (60 * AINPUT_WHEEL_SCALE, 60 * AINPUT_WHEEL_SCALE),
             "each axis keeps its own half detent"
         );
         assert!(
