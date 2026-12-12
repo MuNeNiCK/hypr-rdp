@@ -5,9 +5,9 @@ use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use ironrdp_server::{DesktopSize, DisplayUpdate};
-use tokio::sync::mpsc;
+use ironrdp_server::DesktopSize;
 
+use super::update_channel::DisplayUpdateSender;
 use super::CaptureMode;
 use crate::egfx::{EgfxShared, H264BackendPolicy, H264RateControl};
 use crate::input::{OutputLayoutSnapshot, SharedOutputLayout};
@@ -152,7 +152,7 @@ fn refresh_output_layout_for_capture(
 /// The caller is responsible for creating/managing the headless output.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_capture(
-    tx: mpsc::Sender<DisplayUpdate>,
+    tx: DisplayUpdateSender,
     capture_dead: std::sync::Arc<tokio::sync::Notify>,
     capture_mode: CaptureMode,
     egfx_shared: Option<Arc<EgfxShared>>,
@@ -212,7 +212,7 @@ pub async fn start_capture(
 
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
-    tx: mpsc::Sender<DisplayUpdate>,
+    tx: DisplayUpdateSender,
     info_tx: tokio::sync::oneshot::Sender<Result<CaptureInfo>>,
     capture_mode: CaptureMode,
     egfx_shared: Option<Arc<EgfxShared>>,
@@ -347,7 +347,7 @@ fn create_shm_fd(size: usize) -> Result<OwnedFd> {
 
 #[allow(clippy::too_many_arguments)]
 fn capture_thread_inner(
-    tx: mpsc::Sender<DisplayUpdate>,
+    tx: DisplayUpdateSender,
     info_tx: &mut Option<tokio::sync::oneshot::Sender<Result<CaptureInfo>>>,
     capture_mode: CaptureMode,
     egfx_shared: Option<Arc<EgfxShared>>,

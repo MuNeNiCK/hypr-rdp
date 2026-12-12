@@ -236,7 +236,7 @@ struct Harness {
     ledger: Arc<Mutex<Ledger>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
-    _rx: tokio::sync::mpsc::Receiver<DisplayUpdate>,
+    _rx: crate::capture::update_channel::DisplayUpdateReceiver,
 }
 impl Harness {
     fn new(mode: &str) -> Self {
@@ -269,7 +269,7 @@ impl Harness {
         });
         let conn = Connection::from_socket(client).unwrap();
         let mut queue = conn.new_event_queue();
-        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        let (tx, rx) = crate::capture::update_channel::display_update_channel();
         let mut state = AppState::new(tx, "test-output".into(), capture_stop);
         conn.display().get_registry(&queue.handle(), ());
         queue.roundtrip(&mut state).unwrap();

@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use ironrdp_server::DisplayUpdate;
-use tokio::sync::mpsc;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1;
@@ -18,6 +16,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
+use crate::capture::update_channel::DisplayUpdateSender;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExtFrameFailure {
     Unknown,
@@ -26,7 +26,7 @@ pub(super) enum ExtFrameFailure {
 }
 
 pub(super) struct AppState {
-    pub(super) tx: mpsc::Sender<DisplayUpdate>,
+    pub(super) tx: DisplayUpdateSender,
     pub(super) target_output_name: String,
     // Globals
     pub(super) shm: Option<wl_shm::WlShm>,
@@ -67,7 +67,7 @@ pub(super) fn is_active_wlr_frame_event(active_frame_id: Option<u32>, frame_id: 
 
 impl AppState {
     pub(super) fn new(
-        tx: mpsc::Sender<DisplayUpdate>,
+        tx: DisplayUpdateSender,
         target_output_name: String,
         stop_flag: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
