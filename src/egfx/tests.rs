@@ -1052,7 +1052,8 @@ fn building_new_gfx_server_resets_stale_negotiated_state() {
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut factory = HyprGfxFactory::new(Arc::clone(&shared));
     ironrdp_server::ServerEventSender::set_sender(&mut factory, event_tx);
-    let (_bridge, _handle) = ironrdp_server::GfxServerFactory::build_server_with_handle(&factory)
+    let (_bridge, _handle) = factory
+        .build_server_with_handle()
         .expect("EGFX server builds");
 
     assert!(!shared.is_ready());
@@ -1069,9 +1070,9 @@ fn new_gfx_server_requires_fresh_capabilities_and_surface_setup() {
 
     let mut factory = HyprGfxFactory::new(Arc::clone(&shared));
     ironrdp_server::ServerEventSender::set_sender(&mut factory, event_tx.clone());
-    let (mut new_bridge, new_handle) =
-        ironrdp_server::GfxServerFactory::build_server_with_handle(&factory)
-            .expect("new EGFX server builds");
+    let (mut new_bridge, new_handle) = factory
+        .build_server_with_handle()
+        .expect("new EGFX server builds");
 
     assert!(!shared.is_ready());
     assert!(!shared.is_avc_enabled());
@@ -1796,7 +1797,7 @@ fn clearcodec_sequence_wraps_survives_resize_and_resets_for_new_client() {
         negotiated_no_avc_session, process_no_avc_capabilities, start_gfx_channel,
         ClearCodecFrameOracle,
     };
-    use ironrdp_server::{GfxServerFactory, ServerEventSender};
+    use ironrdp_server::ServerEventSender;
     let mut session = negotiated_no_avc_session(8, 8);
     let mut oracle = ClearCodecFrameOracle::new();
     let mut sid = session

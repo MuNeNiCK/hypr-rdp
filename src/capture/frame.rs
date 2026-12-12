@@ -1066,8 +1066,8 @@ mod tests {
         GFX_READY_GRACE,
     };
     use crate::input::OutputLayoutSnapshot;
+    use ironrdp_server::ServerEventSender;
     use ironrdp_server::{DisplayUpdate, PixelFormat};
-    use ironrdp_server::{GfxServerFactory, ServerEventSender};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
@@ -3288,8 +3288,9 @@ mod tests {
         let (first_event_tx, mut first_event_rx) = mpsc::unbounded_channel();
         let mut factory = HyprGfxFactory::new(Arc::clone(&shared));
         ServerEventSender::set_sender(&mut factory, first_event_tx);
-        let (mut first_bridge, _) =
-            GfxServerFactory::build_server_with_handle(&factory).expect("EGFX server builds");
+        let (mut first_bridge, _) = factory
+            .build_server_with_handle()
+            .expect("EGFX server builds");
         start_gfx_channel(&mut first_bridge);
         process_avc444_capabilities(&mut first_bridge);
 
@@ -3317,8 +3318,9 @@ mod tests {
 
         let (second_event_tx, mut second_event_rx) = mpsc::unbounded_channel();
         ServerEventSender::set_sender(&mut factory, second_event_tx);
-        let (mut second_bridge, _) =
-            GfxServerFactory::build_server_with_handle(&factory).expect("EGFX server rebuilds");
+        let (mut second_bridge, _) = factory
+            .build_server_with_handle()
+            .expect("EGFX server rebuilds");
 
         mutate_bgra_tile(&mut first, width, height, stride, 2);
         processor.queue_damage(&[(8, 8, 16, 16)]);

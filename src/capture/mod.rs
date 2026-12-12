@@ -883,121 +883,164 @@ impl HyprDisplay {
         }
     }
 
+    fn request_layout_dispatch(
+        &mut self,
+        layout: DisplayControlMonitorLayout,
+        resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()> + Send + 'static,
+        refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()> + Send + 'static,
+    ) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // IronRDP dispatches `ConnectionOutput::DisplayLayout` directly on
+            // the Tokio async task without `spawn_blocking`. Offload locking
+            // and blocking compositor IPC so calling `request_layout` from a
+            // Tokio worker never panics or stalls the runtime.
+            let inner = Arc::clone(&self.inner);
+            runtime.spawn(async move {
+                let gate = Arc::clone(&inner.lock().await.resize_gate);
+                let permit = gate.lock_owned().await;
+                let worker = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    apply_display_control_layout_with(
+                        &inner,
+                        layout,
+                        resize_headless,
+                        refresh_layout,
+                    );
+                });
+                if let Err(error) = worker.await {
+                    tracing::warn!(%error, "DisplayControl layout worker failed");
+                }
+            });
+            return;
+        }
+
+        self.request_layout_with(layout, resize_headless, refresh_layout);
+    }
+
     fn request_layout_with(
         &mut self,
         layout: DisplayControlMonitorLayout,
-        mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
-        mut refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()>,
+        resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
+        refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()>,
     ) {
-        let monitor = match layout.monitors().iter().find(|m| m.is_primary()) {
-            Some(m) => m,
-            None => match layout.monitors().first() {
-                Some(m) => m,
-                None => return,
-            },
-        };
-
-        let (requested_w, requested_h) = monitor.dimensions();
-        let desktop_scale = monitor.desktop_scale_factor();
-        let device_scale = monitor.device_scale_factor();
-        let physical = monitor.physical_dimensions();
-
-        tracing::info!(
-            w = requested_w,
-            h = requested_h,
-            ?desktop_scale,
-            ?device_scale,
-            ?physical,
-            monitors = layout.monitors().len(),
-            "Client requested DisplayControl layout"
-        );
-
         let gate = Arc::clone(&self.inner.blocking_lock().resize_gate);
         let _permit = gate.blocking_lock();
-        let mut inner = self.inner.blocking_lock();
-        if inner.closed {
-            return;
-        }
-        let source_size = inner
-            .output_layout
-            .snapshot()
-            .map(|snapshot| (snapshot.output_w, snapshot.output_h));
-        let decision = display_control_resize_decision(
-            &layout,
-            inner.output.is_some(),
-            inner.resolution_fixed,
-            inner.resolution,
-            source_size,
+        apply_display_control_layout_with(&self.inner, layout, resize_headless, refresh_layout);
+    }
+}
+
+fn apply_display_control_layout_with(
+    inner: &Mutex<HyprDisplayInner>,
+    layout: DisplayControlMonitorLayout,
+    mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
+    mut refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()>,
+) {
+    let monitor = match layout.monitors().iter().find(|m| m.is_primary()) {
+        Some(m) => m,
+        None => match layout.monitors().first() {
+            Some(m) => m,
+            None => return,
+        },
+    };
+
+    let (requested_w, requested_h) = monitor.dimensions();
+    let desktop_scale = monitor.desktop_scale_factor();
+    let device_scale = monitor.device_scale_factor();
+    let physical = monitor.physical_dimensions();
+
+    tracing::info!(
+        w = requested_w,
+        h = requested_h,
+        ?desktop_scale,
+        ?device_scale,
+        ?physical,
+        monitors = layout.monitors().len(),
+        "Client requested DisplayControl layout"
+    );
+
+    let mut inner = inner.blocking_lock();
+    if inner.closed {
+        return;
+    }
+    let source_size = inner
+        .output_layout
+        .snapshot()
+        .map(|snapshot| (snapshot.output_w, snapshot.output_h));
+    let decision = display_control_resize_decision(
+        &layout,
+        inner.output.is_some(),
+        inner.resolution_fixed,
+        inner.resolution,
+        source_size,
+    );
+    let Some(decision) = reconcile_resize_decision(&inner, decision) else {
+        tracing::trace!(
+            resolution_fixed = inner.resolution_fixed,
+            physical_output = inner.output.is_some(),
+            "Ignoring DisplayControl layout for current output policy"
         );
-        let Some(decision) = reconcile_resize_decision(&inner, decision) else {
-            tracing::trace!(
-                resolution_fixed = inner.resolution_fixed,
-                physical_output = inner.output.is_some(),
-                "Ignoring DisplayControl layout for current output policy"
-            );
-            return;
-        };
+        return;
+    };
 
-        if decision.width != (requested_w & !1) || decision.height != (requested_h & !1) {
-            match decision.target {
-                ResizeTarget::PhysicalPresentation => {
-                    tracing::info!(
-                        requested_w,
-                        requested_h,
-                        applied_w = decision.width,
-                        applied_h = decision.height,
-                        source_w = source_size.map(|(w, _)| w).unwrap_or_default(),
-                        source_h = source_size.map(|(_, h)| h).unwrap_or_default(),
-                        "DisplayControl presentation fitted to encoder limits and captured source"
-                    );
-                }
-                ResizeTarget::ManagedHeadlessOutput => {
-                    tracing::warn!(
-                        requested_w,
-                        requested_h,
-                        applied_w = decision.width,
-                        applied_h = decision.height,
-                        "DisplayControl size exceeds H.264 software encoder policy limit; clamping"
-                    );
-                }
-            }
-        }
-
+    if decision.width != (requested_w & !1) || decision.height != (requested_h & !1) {
         match decision.target {
-            ResizeTarget::ManagedHeadlessOutput => {
-                tracing::info!(
-                    w = decision.width,
-                    h = decision.height,
-                    "Client requested resize via DisplayControl"
-                );
-
-                if let Some(desktop_size) = apply_resize_decision_with(
-                    &mut inner,
-                    decision,
-                    &mut resize_headless,
-                    &mut refresh_layout,
-                ) {
-                    let _ = inner
-                        .update_tx
-                        .try_send(DisplayUpdate::Resize(desktop_size));
-                }
-            }
             ResizeTarget::PhysicalPresentation => {
                 tracing::info!(
-                    w = decision.width,
-                    h = decision.height,
-                    "Client requested physical-output presentation resize via DisplayControl"
+                    requested_w,
+                    requested_h,
+                    applied_w = decision.width,
+                    applied_h = decision.height,
+                    source_w = source_size.map(|(w, _)| w).unwrap_or_default(),
+                    source_h = source_size.map(|(_, h)| h).unwrap_or_default(),
+                    "DisplayControl presentation fitted to encoder limits and captured source"
                 );
-                if let Some(desktop_size) = apply_resize_decision_with(
-                    &mut inner,
-                    decision,
-                    &mut resize_headless,
-                    &mut refresh_layout,
-                ) {
-                    let _ = inner
-                        .update_tx
-                        .try_send(DisplayUpdate::Resize(desktop_size));
-                }
+            }
+            ResizeTarget::ManagedHeadlessOutput => {
+                tracing::warn!(
+                    requested_w,
+                    requested_h,
+                    applied_w = decision.width,
+                    applied_h = decision.height,
+                    "DisplayControl size exceeds H.264 software encoder policy limit; clamping"
+                );
+            }
+        }
+    }
+
+    match decision.target {
+        ResizeTarget::ManagedHeadlessOutput => {
+            tracing::info!(
+                w = decision.width,
+                h = decision.height,
+                "Client requested resize via DisplayControl"
+            );
+
+            if let Some(desktop_size) = apply_resize_decision_with(
+                &mut inner,
+                decision,
+                &mut resize_headless,
+                &mut refresh_layout,
+            ) {
+                let _ = inner
+                    .update_tx
+                    .try_send(DisplayUpdate::Resize(desktop_size));
+            }
+        }
+        ResizeTarget::PhysicalPresentation => {
+            tracing::info!(
+                w = decision.width,
+                h = decision.height,
+                "Client requested physical-output presentation resize via DisplayControl"
+            );
+            if let Some(desktop_size) = apply_resize_decision_with(
+                &mut inner,
+                decision,
+                &mut resize_headless,
+                &mut refresh_layout,
+            ) {
+                let _ = inner
+                    .update_tx
+                    .try_send(DisplayUpdate::Resize(desktop_size));
             }
         }
     }
@@ -1099,7 +1142,7 @@ impl RdpServerDisplay for HyprDisplay {
     }
 
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
-        self.request_layout_with(
+        self.request_layout_dispatch(
             layout,
             resize_headless_output,
             SharedOutputLayout::update_from_output_with_presentation,
@@ -3224,6 +3267,45 @@ mod managed_headless_resize {
             (snapshot.output_w, snapshot.output_h),
             (1920, 1080),
             "closed display must not publish a stale reload layout"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_layout_offloads_safely_from_tokio_runtime() {
+        let (mut display, mut rx) =
+            headless_display_for_callback_test_with_scale((1920, 1080), 1.25);
+        let log: ResizeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Regression for Issue #146: ironrdp-server invokes `request_layout`
+        // directly on the Tokio async task without `spawn_blocking`. Calling
+        // `blocking_lock` inline would panic on a `current_thread` runtime.
+        display.request_layout_dispatch(
+            single_primary(2496, 1664),
+            recording_resize(&log),
+            refresh_headless_layout_for_test,
+        );
+
+        let update = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("DisplayControl resize must finish promptly")
+            .expect("DisplayUpdate::Resize emitted");
+        assert!(matches!(
+            update,
+            DisplayUpdate::Resize(DesktopSize {
+                width: 2496,
+                height: 1664,
+            })
+        ));
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".into(), 2496, 1664, 1.25)]
+        );
+        assert_eq!(
+            display.size().await,
+            DesktopSize {
+                width: 2496,
+                height: 1664,
+            }
         );
     }
 }
