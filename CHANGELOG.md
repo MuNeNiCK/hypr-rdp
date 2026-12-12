@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.10] - 2026-12-12
+
+### Changed
+
+- Updated IronRDP to an upstream revision with CredSSP SPNEGO and bare NTLM auto-detection, `INFOTYPE_LOGON` support, unauthenticated negotiation timeouts, and concurrent preemption candidates, and refreshed Cargo dependencies including `picky-asn1-der` 0.5.9 and Rustls 0.23.49 (`aws-lc-rs`).
+
+### Fixed
+
+- Fixed scroll wheel input over the `ainput` dynamic virtual channel: 16.16 fixed-point wheel deltas are now scaled properly instead of emitting thousands of detents per scroll packet.
+- Fixed managed headless outputs resetting to Hyprland's default resolution and scale on config reload: `hypr-rdp` now listens for `configreloaded` events on Hyprland's socket2 and re-applies the active managed output rule.
+- Fixed CredSSP authentication failures with clients that send bare NTLM or Windows-style `NegTokenResp` payloads, and prevented idle unauthenticated TCP connections from blocking valid logins.
+- Fixed unbounded memory growth on the legacy bitmap display path when capture outpaces slow or stalled clients by keeping only the latest pending bitmap frame while preserving lossless control and resize updates.
+
 ## [0.1.9] - 2026-11-22
 
 ### Added
