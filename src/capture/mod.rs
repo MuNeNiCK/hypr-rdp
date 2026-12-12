@@ -5,6 +5,7 @@ pub mod dmabuf;
 mod frame;
 mod scale;
 mod session_memory;
+mod update_channel;
 mod wayland;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,10 +19,11 @@ use ironrdp_server::{
     DesktopSize, DisplayContext, DisplayUpdate, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerError, ServerErrorExt as _, ServerResult,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 use crate::egfx::{EgfxShared, H264BackendPolicy, H264RateControl};
 use crate::input::{PreparedOutputLayout, SharedOutputLayout};
+use update_channel::{display_update_channel, DisplayUpdateReceiver, DisplayUpdateSender};
 
 pub(crate) use wayland::HeadlessOutputGuard;
 
@@ -47,8 +49,8 @@ struct HyprDisplayInner {
     output_name: String,
     egfx_shared: Option<Arc<EgfxShared>>,
     output_layout: Arc<SharedOutputLayout>,
-    update_tx: mpsc::Sender<DisplayUpdate>,
-    update_rx: Option<mpsc::Receiver<DisplayUpdate>>,
+    update_tx: DisplayUpdateSender,
+    update_rx: Option<DisplayUpdateReceiver>,
     bitrate: u32,
     quality: u8,
     rate_control: H264RateControl,
@@ -629,7 +631,7 @@ impl HyprDisplay {
         resolution_fixed: bool,
         output: Option<String>,
     ) -> Result<(Self, HyprDisplayHandle, (u16, u16))> {
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = display_update_channel();
         let requested_resolution = resolution;
         let configured_resolution = clamp_to_h264_software_limits(resolution.0, resolution.1);
         if configured_resolution != requested_resolution {
@@ -1021,9 +1023,7 @@ fn apply_display_control_layout_with(
                 &mut resize_headless,
                 &mut refresh_layout,
             ) {
-                let _ = inner
-                    .update_tx
-                    .try_send(DisplayUpdate::Resize(desktop_size));
+                let _ = inner.update_tx.send(DisplayUpdate::Resize(desktop_size));
             }
         }
         ResizeTarget::PhysicalPresentation => {
@@ -1038,9 +1038,7 @@ fn apply_display_control_layout_with(
                 &mut resize_headless,
                 &mut refresh_layout,
             ) {
-                let _ = inner
-                    .update_tx
-                    .try_send(DisplayUpdate::Resize(desktop_size));
+                let _ = inner.update_tx.send(DisplayUpdate::Resize(desktop_size));
             }
         }
     }
@@ -1081,7 +1079,7 @@ impl HyprDisplay {
             ));
         }
 
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = display_update_channel();
         inner.update_tx = tx.clone();
 
         let pending_initial_resize = inner.pending_initial_resize.take();
@@ -1164,7 +1162,7 @@ fn capture_start_error(error: anyhow::Error) -> ServerError {
 }
 
 struct HyprDisplayUpdates {
-    rx: mpsc::Receiver<DisplayUpdate>,
+    rx: DisplayUpdateReceiver,
     /// Signaled when the capture thread exits without a stop request. The
     /// display half keeps a live sender for resize delivery, so the update
     /// channel cannot close by itself; without this signal a dead capture
@@ -1211,19 +1209,17 @@ mod tests {
 
     #[tokio::test]
     async fn next_update_delivers_buffered_updates_before_the_death_signal() {
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = display_update_channel();
         let capture_dead = Arc::new(tokio::sync::Notify::new());
         let mut updates = HyprDisplayUpdates {
             rx,
             capture_dead: Arc::clone(&capture_dead),
         };
 
-        tx.send(DisplayUpdate::Resize(DesktopSize {
+        assert!(tx.send(DisplayUpdate::Resize(DesktopSize {
             width: 800,
             height: 600,
-        }))
-        .await
-        .unwrap();
+        })));
         capture_dead.notify_one();
 
         assert!(matches!(
@@ -1239,7 +1235,7 @@ mod tests {
     async fn next_update_disconnects_when_capture_dies_with_a_live_sender() {
         // The display half keeps a sender clone for resizes, so the channel
         // alone can never close; the death signal must end the session.
-        let (tx, rx) = mpsc::channel::<DisplayUpdate>(4);
+        let (tx, rx) = display_update_channel();
         let capture_dead = Arc::new(tokio::sync::Notify::new());
         let mut updates = HyprDisplayUpdates {
             rx,
@@ -1250,6 +1246,62 @@ mod tests {
 
         assert!(updates.next_update().await.unwrap().is_none());
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn next_update_bounds_flooded_bitmaps_and_preserves_control_order() {
+        use bytes::Bytes;
+        use ironrdp_server::{BitmapUpdate, PixelFormat};
+        use std::num::{NonZeroU16, NonZeroUsize};
+
+        let (tx, rx) = display_update_channel();
+        let capture_dead = Arc::new(tokio::sync::Notify::new());
+        let mut updates = HyprDisplayUpdates { rx, capture_dead };
+
+        let make_bitmap = |tag: u8| {
+            DisplayUpdate::Bitmap(BitmapUpdate {
+                x: 0,
+                y: 0,
+                width: NonZeroU16::new(8).unwrap(),
+                height: NonZeroU16::new(8).unwrap(),
+                format: PixelFormat::BgrA32,
+                data: Bytes::from(vec![tag; 8 * 8 * 4]),
+                stride: NonZeroUsize::new(32).unwrap(),
+            })
+        };
+
+        // Flood bitmaps before Resize, then send pointer + Resize + more bitmaps
+        // without polling `next_update`.
+        for frame in 1u8..=32 {
+            assert!(tx.send(make_bitmap(frame)));
+        }
+        assert!(tx.send(DisplayUpdate::DefaultPointer));
+        assert!(tx.send(DisplayUpdate::Resize(DesktopSize {
+            width: 1920,
+            height: 1080,
+        })));
+        for frame in 33u8..=64 {
+            assert!(tx.send(make_bitmap(frame)));
+        }
+
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::DefaultPointer)
+        ));
+        assert!(matches!(
+            updates.next_update().await.unwrap(),
+            Some(DisplayUpdate::Resize(DesktopSize {
+                width: 1920,
+                height: 1080,
+            }))
+        ));
+        let Some(DisplayUpdate::Bitmap(bitmap)) = updates.next_update().await.unwrap() else {
+            panic!("expected latest bitmap update");
+        };
+        assert_eq!(bitmap.data[0], 64);
+
+        drop(tx);
+        assert!(updates.next_update().await.unwrap().is_none());
     }
 
     #[test]
@@ -1291,7 +1343,7 @@ mod output_downscaling {
         resolution: (u32, u32),
     ) -> (
         HyprDisplay,
-        mpsc::Receiver<DisplayUpdate>,
+        DisplayUpdateReceiver,
         Arc<EgfxShared>,
         Arc<SharedOutputLayout>,
     ) {
@@ -1303,11 +1355,11 @@ mod output_downscaling {
         resolution: (u32, u32),
     ) -> (
         HyprDisplay,
-        mpsc::Receiver<DisplayUpdate>,
+        DisplayUpdateReceiver,
         Arc<EgfxShared>,
         Arc<SharedOutputLayout>,
     ) {
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = display_update_channel();
         let shared = Arc::new(EgfxShared::with_codec_policy(
             DEFAULT_MAX_FRAMES_IN_FLIGHT,
             EgfxCodecPolicy::Auto,
@@ -1889,7 +1941,7 @@ mod managed_headless_resize {
 
     fn headless_inner_for_resize_test_with_tx(
         resolution: (u32, u32),
-        tx: mpsc::Sender<DisplayUpdate>,
+        tx: DisplayUpdateSender,
     ) -> HyprDisplayInner {
         let output_layout = Arc::new(SharedOutputLayout::new());
         output_layout
@@ -1935,21 +1987,21 @@ mod managed_headless_resize {
     }
 
     fn headless_inner_for_resize_test(resolution: (u32, u32)) -> HyprDisplayInner {
-        let (tx, _rx) = mpsc::channel(4);
+        let (tx, _rx) = display_update_channel();
         headless_inner_for_resize_test_with_tx(resolution, tx)
     }
 
     fn headless_display_for_callback_test(
         resolution: (u32, u32),
-    ) -> (HyprDisplay, mpsc::Receiver<DisplayUpdate>) {
+    ) -> (HyprDisplay, DisplayUpdateReceiver) {
         headless_display_for_callback_test_with_scale(resolution, 1.0)
     }
 
     fn headless_display_for_callback_test_with_scale(
         resolution: (u32, u32),
         headless_scale: f64,
-    ) -> (HyprDisplay, mpsc::Receiver<DisplayUpdate>) {
-        let (tx, rx) = mpsc::channel(4);
+    ) -> (HyprDisplay, DisplayUpdateReceiver) {
+        let (tx, rx) = display_update_channel();
         let mut inner = headless_inner_for_resize_test_with_tx(resolution, tx);
         inner.headless_scale = headless_scale;
         (
@@ -1992,8 +2044,8 @@ mod managed_headless_resize {
         baseline: (u32, u32),
         current: (u32, u32),
         scale: f64,
-    ) -> (HyprDisplayHandle, mpsc::Receiver<DisplayUpdate>) {
-        let (tx, rx) = mpsc::channel(4);
+    ) -> (HyprDisplayHandle, DisplayUpdateReceiver) {
+        let (tx, rx) = display_update_channel();
         let mut inner = headless_inner_for_resize_test_with_tx(current, tx);
         inner.headless_scale = scale;
         inner.idle_resolution = Some(baseline);
@@ -3012,7 +3064,7 @@ mod managed_headless_resize {
 
     #[test]
     fn managed_headless_config_reload_reapplies_session_size_scale_and_identity_layout() {
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = display_update_channel();
         let mut inner = headless_inner_for_resize_test_with_tx((3774, 2138), tx);
         inner.headless_scale = 2.0;
         // Simulate Hyprland resetting the managed output to 1920x1080 and

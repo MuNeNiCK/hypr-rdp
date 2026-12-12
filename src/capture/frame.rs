@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ironrdp_server::{BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat};
-use tokio::sync::mpsc;
+
+use crate::capture::update_channel::DisplayUpdateSender;
 
 use crate::egfx::{
     avc444_dimensions_supported, EgfxFrameCodec as EgfxCodec, EgfxFrameFlowSnapshot,
@@ -630,11 +631,11 @@ impl FrameProcessor {
     }
 
     /// Process a captured frame. Returns true if the capture loop should continue.
-    pub(super) fn process(&mut self, data: &[u8], tx: &mpsc::Sender<DisplayUpdate>) -> bool {
+    pub(super) fn process(&mut self, data: &[u8], tx: &DisplayUpdateSender) -> bool {
         self.process_at(data, tx, Instant::now())
     }
 
-    fn process_at(&mut self, data: &[u8], tx: &mpsc::Sender<DisplayUpdate>, now: Instant) -> bool {
+    fn process_at(&mut self, data: &[u8], tx: &DisplayUpdateSender, now: Instant) -> bool {
         let force_egfx_full_frame = self
             .egfx_shared
             .as_ref()
@@ -657,7 +658,7 @@ impl FrameProcessor {
                     "Sending initial resize after graphics channel is ready"
                 );
                 self.pending_initial_resize = None;
-                if tx.blocking_send(DisplayUpdate::Resize(size)).is_err() {
+                if !tx.send(DisplayUpdate::Resize(size)) {
                     tracing::info!("Display update channel closed");
                 }
                 return false;
@@ -1027,6 +1028,10 @@ impl FrameProcessor {
         };
 
         if !sent_via_egfx && should_send_bitmap {
+            if tx.is_closed() {
+                tracing::info!("Display update channel closed");
+                return false;
+            }
             self.sent_first_frame = true;
             let update = DisplayUpdate::Bitmap(BitmapUpdate {
                 x: 0,
@@ -1037,7 +1042,7 @@ impl FrameProcessor {
                 data: Bytes::copy_from_slice(data),
                 stride: NonZeroUsize::new(self.stride as usize).expect("stride is non-zero"),
             });
-            if tx.blocking_send(update).is_err() {
+            if !tx.send(update) {
                 tracing::info!("Display update channel closed");
                 return false;
             }
@@ -1196,7 +1201,7 @@ mod tests {
     }
 
     fn assert_bitmap_update(
-        rx: &mut mpsc::Receiver<DisplayUpdate>,
+        rx: &mut crate::capture::update_channel::DisplayUpdateReceiver,
         width: usize,
         height: usize,
         stride: usize,
@@ -1341,7 +1346,7 @@ mod tests {
         let height = 16;
         let stride = width * 4;
         let (shared, _event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -1372,7 +1377,7 @@ mod tests {
         let (shared, _event_rx) =
             negotiated_egfx_with_policy(width as u16, height as u16, EgfxCodecPolicy::Avc420);
         assert!(!shared.is_avc444_enabled());
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -1400,7 +1405,7 @@ mod tests {
         let width = 8;
         let height = 4;
         let stride = width * 4 + 8;
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -1449,7 +1454,7 @@ mod tests {
         )
         .expect("scaled frame prepares");
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut processor = FrameProcessor::new(
             None,
             prepared.width,
@@ -1483,7 +1488,7 @@ mod tests {
         let stride = width * 4;
         let shared = unnegotiated_egfx_shared(width as u16, height as u16, EgfxCodecPolicy::Auto);
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(shared),
@@ -1512,7 +1517,8 @@ mod tests {
             let stride = width * 4;
             let shared = unnegotiated_egfx_shared(width as u16, height as u16, policy);
 
-            let (display_tx, mut display_rx) = mpsc::channel(4);
+            let (display_tx, mut display_rx) =
+                crate::capture::update_channel::display_update_channel();
             let frame = gradient_bgra_frame(width, height, stride);
             let mut processor = FrameProcessor::new(
                 Some(shared),
@@ -1570,14 +1576,14 @@ mod tests {
         };
 
         let start = Instant::now();
-        let (first_tx, mut first_rx) = mpsc::channel(4);
+        let (first_tx, mut first_rx) = crate::capture::update_channel::display_update_channel();
         let mut first = build(&shared);
         first.queue_damage(&[(0, 0, width as i32, height as i32)]);
         assert!(first.process_at(&frame, &first_tx, start));
         assert!(first_rx.try_recv().is_err());
         drop(first);
 
-        let (second_tx, mut second_rx) = mpsc::channel(4);
+        let (second_tx, mut second_rx) = crate::capture::update_channel::display_update_channel();
         let mut second = build(&shared);
         second.queue_damage(&[(0, 0, width as i32, height as i32)]);
         assert!(second.process_at(&frame, &second_tx, start + GFX_READY_GRACE));
@@ -1595,7 +1601,7 @@ mod tests {
         let stride = width * 4;
         let shared = unnegotiated_egfx_shared(width as u16, height as u16, EgfxCodecPolicy::Auto);
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(shared),
@@ -1626,7 +1632,7 @@ mod tests {
         let height = 16;
         let stride = width * 4;
         let (shared, mut event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -1670,7 +1676,8 @@ mod tests {
                 let mut session = unnegotiated_egfx_session(160, 80, EgfxCodecPolicy::ClearCodec);
                 start_gfx_channel(&mut session.bridge);
                 let mut processor = clearcodec_processor(Arc::clone(&session.shared), 160, 80, 648);
-                let (display_tx, mut display_rx) = mpsc::channel(4);
+                let (display_tx, mut display_rx) =
+                    crate::capture::update_channel::display_update_channel();
                 let mut frame = gradient_bgra_frame(160, 80, 648);
                 let full = [(0, 0, 160, 80)];
                 processor.queue_damage(&full);
@@ -1765,7 +1772,7 @@ mod tests {
         let height = 16;
         let stride = width * 4;
         let (shared, mut event_rx) = negotiated_no_avc_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -1845,7 +1852,8 @@ mod tests {
             let mut session = negotiated_no_avc_session(2, 2);
             let mut processor = clearcodec_processor(Arc::clone(&session.shared), 2, 2, 12);
             processor.pixel_format = format;
-            let (display_tx, mut display_rx) = mpsc::channel(4);
+            let (display_tx, mut display_rx) =
+                crate::capture::update_channel::display_update_channel();
             processor.queue_damage(&[(0, 0, 2, 2)]);
             assert!(processor.process(&source, &display_tx), "format {format:?}");
             ClearCodecFrameOracle::new().assert_frame(
@@ -1873,7 +1881,8 @@ mod tests {
                 2 => processor.pixel_format = PixelFormat::ARgb32,
                 _ => session.event_rx.close(),
             }
-            let (display_tx, mut display_rx) = mpsc::channel(4);
+            let (display_tx, mut display_rx) =
+                crate::capture::update_channel::display_update_channel();
             processor.queue_damage(&[(0, 0, 16, 16)]);
             assert!(!processor.process(&frame, &display_tx));
             assert!(!processor.sent_first_frame);
@@ -1889,7 +1898,7 @@ mod tests {
     fn clearcodec_capture_retains_damage_under_backpressure_and_resumes_after_ack() {
         let mut session = negotiated_no_avc_session(160, 80);
         let mut processor = clearcodec_processor(Arc::clone(&session.shared), 160, 80, 648);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut oracle = ClearCodecFrameOracle::new();
         let mut frame = vec![0; 648 * 80];
         let full = [(0, 0, 160, 80)];
@@ -1965,7 +1974,7 @@ mod tests {
     #[test]
     fn clearcodec_capture_rebuild_resize_and_full_refresh_preserve_session_sequence() {
         let mut session = negotiated_no_avc_session(16, 16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut oracle = ClearCodecFrameOracle::new();
         for (index, width) in [16, 16, 24].into_iter().enumerate() {
             if index == 2 {
@@ -2033,7 +2042,7 @@ mod tests {
             frame[offset..offset + 4].copy_from_slice(pixel);
         }
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut processor = FrameProcessor::new(
             None,
             width as u32,
@@ -2064,7 +2073,7 @@ mod tests {
         let height = 16;
         let stride = width * 4;
         let (shared, _event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -2102,7 +2111,7 @@ mod tests {
         let stride = width * 4;
         let (shared, mut event_rx) =
             negotiated_egfx_with_policy(width as u16, height as u16, EgfxCodecPolicy::Auto);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let short_frame = vec![0x7f; stride * (height - 1)];
 
         let mut processor = FrameProcessor::new(
@@ -2134,7 +2143,7 @@ mod tests {
         let stride = width * 4;
         let (shared, mut event_rx) =
             negotiated_egfx_with_policy(width as u16, height as u16, EgfxCodecPolicy::Avc420);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -2205,7 +2214,7 @@ mod tests {
         let stride = width * 4;
         let (shared, mut event_rx) =
             negotiated_egfx_with_policy(width as u16, height as u16, EgfxCodecPolicy::Avc420);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new_with_h264_backend(
             Some(Arc::clone(&shared)),
@@ -2261,7 +2270,7 @@ mod tests {
         let height = 64;
         let stride = width * 4;
         let (shared, mut event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         second[(16 * stride) + (16 * 4)] ^= 0x7f;
@@ -2308,7 +2317,7 @@ mod tests {
         let stride = width * 4;
         let mut session = tracked_avc444_session(width as u16, height as u16, 3);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let frame = gradient_bgra_frame(width, height, stride);
 
         let mut processor = FrameProcessor::new(
@@ -2374,7 +2383,7 @@ mod tests {
         let stride = width * 4;
         let mut session = tracked_avc444_session(width as u16, height as u16, 3);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         let mut third = first.clone();
@@ -2452,7 +2461,7 @@ mod tests {
         let height = 64;
         let stride = width * 4;
         let (shared, event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         second[4] = 0x40;
@@ -2526,7 +2535,7 @@ mod tests {
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         second[16 * stride + 16 * 4] ^= 0x7f;
@@ -2613,7 +2622,7 @@ mod tests {
         let (width, height, stride) = (64, 64, 256);
         let mut session = tracked_avc444_session(width as u16, height as u16, 3);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new_with_h264_backend(
             Some(Arc::clone(&shared)),
@@ -2710,7 +2719,7 @@ mod tests {
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -2765,7 +2774,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -2826,7 +2835,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -2887,7 +2896,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -2950,7 +2959,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         second[(10 * stride) + (10 * 4)] ^= 0x7f;
@@ -3020,7 +3029,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = solid_bgra_frame(width, height, stride, 128, 128, 128);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -3074,7 +3083,7 @@ mod tests {
         let mut oracle = Avc444PresentationOracle::new(width, height);
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let color_a = (0u8, 0u8, 187u8);
         let color_b = (0u8, 17u8, 17u8);
         let mut frame = solid_bgra_frame(width, height, stride, 128, 128, 128);
@@ -3128,7 +3137,7 @@ mod tests {
         let stride = width * 4;
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -3189,7 +3198,7 @@ mod tests {
         let stride = width * 4;
         let mut session = tracked_avc444_session(width as u16, height as u16, 1);
         let shared = Arc::clone(&session.shared);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut frame = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -3294,7 +3303,7 @@ mod tests {
         start_gfx_channel(&mut first_bridge);
         process_avc444_capabilities(&mut first_bridge);
 
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let mut first = gradient_bgra_frame(width, height, stride);
         let mut processor = FrameProcessor::new(
             Some(Arc::clone(&shared)),
@@ -3352,7 +3361,7 @@ mod tests {
         let height = 64;
         let stride = width * 4;
         let (shared, mut event_rx) = negotiated_avc444_egfx(width as u16, height as u16);
-        let (display_tx, mut display_rx) = mpsc::channel(4);
+        let (display_tx, mut display_rx) = crate::capture::update_channel::display_update_channel();
         let first = gradient_bgra_frame(width, height, stride);
         let mut second = first.clone();
         second[8] = 0x7f;
