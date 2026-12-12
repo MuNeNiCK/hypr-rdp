@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use ironrdp_egfx::server::{GraphicsPipelineHandler, GraphicsPipelineServer};
 use ironrdp_server::{
-    GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender,
+    GfxContext, GfxDvcBridge, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender,
 };
 use tokio::sync::mpsc;
 
@@ -117,25 +117,8 @@ impl HyprGfxFactory {
             event_sender: None,
         }
     }
-}
 
-impl ServerEventSender for HyprGfxFactory {
-    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
-        self.event_sender = Some(sender.clone());
-        if let Ok(mut guard) = self.shared.event_sender.lock() {
-            *guard = Some(sender);
-        }
-    }
-}
-
-impl GfxServerFactory for HyprGfxFactory {
-    fn build_gfx_handler(&self) -> Box<dyn GraphicsPipelineHandler> {
-        Box::new(HyprGraphicsHandler {
-            shared: Arc::clone(&self.shared),
-        })
-    }
-
-    fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+    pub(crate) fn build_server_with_handle(&self) -> Option<(GfxDvcBridge, GfxServerHandle)> {
         self.shared.reset_for_new_client();
 
         let handler = Box::new(HyprGraphicsHandler {
@@ -158,6 +141,30 @@ impl GfxServerFactory for HyprGfxFactory {
         }
 
         Some((bridge, handle))
+    }
+}
+
+impl ServerEventSender for HyprGfxFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        self.event_sender = Some(sender.clone());
+        if let Ok(mut guard) = self.shared.event_sender.lock() {
+            *guard = Some(sender);
+        }
+    }
+}
+
+impl GfxServerFactory for HyprGfxFactory {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(HyprGraphicsHandler {
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    fn build_server_with_handle(
+        &self,
+        _ctx: GfxContext,
+    ) -> Option<(GfxDvcBridge, GfxServerHandle)> {
+        HyprGfxFactory::build_server_with_handle(self)
     }
 }
 

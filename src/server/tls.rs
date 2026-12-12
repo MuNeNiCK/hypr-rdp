@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn auto_generated_tls_identity_loads_and_reuses_existing_pair() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = unique_temp_dir();
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn the_auto_generated_certificate_uses_an_rsa_key() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = unique_temp_dir();
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn an_existing_ecdsa_identity_is_not_replaced() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let dir = unique_temp_dir();
         std::fs::create_dir_all(&dir).expect("temp dir");

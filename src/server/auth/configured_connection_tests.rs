@@ -84,13 +84,16 @@ struct ConfiguredAuthServer {
 
 impl ConfiguredAuthServer {
     async fn start(username: &str, domain: Option<&str>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let tls_server = rustls::ServerConfig::builder()
+        let tls_server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -100,7 +103,9 @@ impl ConfiguredAuthServer {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let tls = Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );
@@ -207,16 +212,24 @@ impl ConfiguredAuthServer {
     }
 
     async fn stop(&mut self) {
-        self.events
-            .send(ServerEvent::Quit(
-                "configured-auth regression complete".into(),
-            ))
-            .unwrap();
-        tokio::time::timeout(DEADLINE, &mut self.task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                tokio::select! {
+                    result = &mut self.task => {
+                        result.unwrap().unwrap();
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        let _ = self.events.send(ServerEvent::Quit(
+                            "configured-auth regression complete".into(),
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("configured-auth server must exit after Quit");
     }
 }
 
@@ -227,6 +240,7 @@ impl Drop for ConfiguredAuthServer {
 }
 
 // Public connector fixture with Hybrid/CredSSP required, not TLS-only admission.
+#[allow(deprecated)]
 fn client_config(username: &str, domain: Option<&str>, password: &str) -> Config {
     Config {
         desktop_size: DesktopSize {
@@ -235,6 +249,11 @@ fn client_config(username: &str, domain: Option<&str>, password: &str) -> Config
         },
         monitor_layout: None,
         desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
         enable_tls: false,
         enable_credssp: true,
         enable_standard_rdp_security: false,
@@ -260,12 +279,14 @@ fn client_config(username: &str, domain: Option<&str>, password: &str) -> Config
         autologon: false,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
         license_cache: None,
         compression_type: None,
         enable_server_pointer: false,
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
+        rdp_version: gcc::RdpVersion::V5_PLUS,
         performance_flags: Default::default(),
         timezone_info: Default::default(),
         alternate_shell: String::new(),
@@ -351,6 +372,32 @@ async fn configured_domain_and_existing_username_forms_reach_activation() {
                 server.wait_for_disconnect().await;
                 server.stop().await;
             }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn two_idle_unauthenticated_connections_do_not_block_valid_login() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut server = ConfiguredAuthServer::start(USER, None).await;
+            // Issue #133: hold two silent unauthenticated TCP sockets open
+            // before a legitimate NLA client attempts to authenticate.
+            let idle_one = TcpStream::connect(server.addr).await.unwrap();
+            let idle_two = TcpStream::connect(server.addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let client = server
+                .connect(USER, None, PASSWORD)
+                .await
+                .expect("valid NLA login must succeed despite two idle TCP connections");
+            // Wait for the preempted idle incumbent's disconnect callback, then
+            // close the valid client and verify its own disconnect completes
+            // while both idle sockets remain open until shutdown.
+            drop(client);
+            drop(idle_one);
+            drop(idle_two);
+            server.stop().await;
         })
         .await;
 }

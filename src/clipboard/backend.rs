@@ -889,10 +889,13 @@ mod tests {
         use ironrdp_cliprdr::CliprdrServer;
         use ironrdp_svc::SvcProcessor;
 
-        fn process(channel: &mut CliprdrServer, pdu: ClipboardPdu<'_>) {
+        fn process(
+            channel: &mut CliprdrServer,
+            pdu: ClipboardPdu<'_>,
+        ) -> Vec<ironrdp_svc::SvcMessage> {
             channel
                 .process(&ironrdp_core::encode_vec(&pdu).unwrap())
-                .unwrap();
+                .unwrap()
         }
         let (backend, mut events) = inbound_backend();
         let pending = Arc::clone(&backend.pending_write);
@@ -2219,10 +2222,13 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        fn process(channel: &mut CliprdrServer, pdu: ClipboardPdu<'_>) {
+        fn process(
+            channel: &mut CliprdrServer,
+            pdu: ClipboardPdu<'_>,
+        ) -> Vec<ironrdp_svc::SvcMessage> {
             channel
                 .process(&ironrdp_core::encode_vec(&pdu).unwrap())
-                .unwrap();
+                .unwrap()
         }
         process(
             &mut channel,
@@ -2278,11 +2284,22 @@ mod tests {
         }
         process(&mut channel, ClipboardPdu::UnlockData(LockDataId(77)));
         for id in [77, 999] {
-            process(
+            let responses = process(
                 &mut channel,
                 ClipboardPdu::FileContentsRequest(request(2, Some(id))),
             );
-            assert!(recv_file_response(&mut events).is_error());
+            assert_eq!(responses.len(), 1, "expected inline error PDU for id={id}");
+            let encoded = responses[0].encode_unframed_pdu().unwrap();
+            let decoded: ClipboardPdu<'_> = ironrdp_core::decode(&encoded).unwrap();
+            let ClipboardPdu::FileContentsResponse(response) = decoded else {
+                panic!("expected FileContentsResponse error PDU for id={id}, got {decoded:?}");
+            };
+            assert!(response.is_error(), "expected error response for id={id}");
+            assert_eq!(response.stream_id(), 2);
+            assert!(
+                events.try_recv().is_err(),
+                "unknown/unlocked clipDataId={id} must be rejected inline"
+            );
         }
         process(
             &mut channel,
