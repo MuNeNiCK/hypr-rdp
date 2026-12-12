@@ -505,7 +505,7 @@ mod tests {
 
     #[test]
     fn wlr_frame_state_reset_clears_active_frame_and_pending_events() {
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (tx, _rx) = crate::capture::update_channel::display_update_channel();
         let mut state = AppState::new(tx, "DP-1".to_string(), Arc::new(AtomicBool::new(false)));
         state.active_wlr_frame_id = Some(42);
         state.frame_ready = true;

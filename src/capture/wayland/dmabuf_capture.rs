@@ -550,7 +550,7 @@ pub(super) fn capture_loop_ext_dmabuf(
                             height = size.height,
                             "Sending initial resize after graphics channel is ready"
                         );
-                        let _ = state.tx.blocking_send(DisplayUpdate::Resize(size));
+                        let _ = state.tx.send(DisplayUpdate::Resize(size));
                         break;
                     }
                 }
