@@ -164,8 +164,25 @@ impl ConfiguredAuthServer {
         domain: Option<&str>,
         password: &str,
     ) -> Result<TokioFramed<tokio_rustls::client::TlsStream<TcpStream>>> {
+        self.connect_from(None, username, domain, password).await
+    }
+
+    async fn connect_from(
+        &self,
+        bind_addr: Option<SocketAddr>,
+        username: &str,
+        domain: Option<&str>,
+        password: &str,
+    ) -> Result<TokioFramed<tokio_rustls::client::TlsStream<TcpStream>>> {
         tokio::time::timeout(DEADLINE, async {
-            let tcp = TcpStream::connect(self.addr).await?;
+            let tcp = match bind_addr {
+                Some(local) => {
+                    let socket = tokio::net::TcpSocket::new_v4()?;
+                    socket.bind(local)?;
+                    socket.connect(self.addr).await?
+                }
+                None => TcpStream::connect(self.addr).await?,
+            };
             let mut connector =
                 ClientConnector::new(client_config(username, domain, password), tcp.local_addr()?);
             let mut framed = TokioFramed::new(tcp);
@@ -397,6 +414,34 @@ async fn two_idle_unauthenticated_connections_do_not_block_valid_login() {
             drop(client);
             drop(idle_one);
             drop(idle_two);
+            server.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn single_peer_idle_flood_does_not_starve_other_peer_login() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut server = ConfiguredAuthServer::start(USER, None).await;
+            // Flood more than IronRDP's 8-candidate preemption pool from one
+            // source IP (127.0.0.1). Per-IP `on_accept` limiting caps this peer
+            // below 8 so a legitimate client from another loopback address
+            // (127.0.0.2) still authenticates immediately.
+            let mut flood = Vec::new();
+            for _ in 0..10 {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+                flood.push(socket.connect(server.addr).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let client = server
+                .connect_from(Some(([127, 0, 0, 2], 0).into()), USER, None, PASSWORD)
+                .await
+                .expect("legitimate peer must authenticate despite another IP's idle flood");
+            drop(client);
+            drop(flood);
             server.stop().await;
         })
         .await;

@@ -18,6 +18,7 @@ use crate::config::RuntimeConfig;
 use crate::egfx::{EgfxShared, HyprGfxFactory};
 use crate::input::{HyprInputHandler, RdpInputSessionSink, SharedOutputLayout};
 
+mod accept_limit;
 pub(crate) mod auth;
 #[cfg(test)]
 mod session_hook_connection_tests;
@@ -183,6 +184,7 @@ struct ClientConnectionHandler {
     input_session_sink: Box<dyn RdpInputSessionSink>,
     session_hooks: Option<SessionHooks>,
     display_session: Option<Box<dyn DisplaySessionSink>>,
+    accept_limiter: accept_limit::PerIpAcceptLimiter,
 }
 
 impl ClientConnectionHandler {
@@ -194,6 +196,7 @@ impl ClientConnectionHandler {
             input_session_sink,
             session_hooks,
             display_session: None,
+            accept_limiter: accept_limit::PerIpAcceptLimiter::new(),
         }
     }
 
@@ -204,6 +207,21 @@ impl ClientConnectionHandler {
 }
 
 impl ConnectionHandler for ClientConnectionHandler {
+    fn on_accept(&mut self, peer: SocketAddr) -> bool {
+        let allowed = self
+            .accept_limiter
+            .allow(peer.ip(), std::time::Instant::now());
+        if !allowed {
+            tracing::warn!(
+                %peer,
+                limit = accept_limit::MAX_ACCEPTS_PER_IP_PER_WINDOW,
+                window_secs = accept_limit::ACCEPT_WINDOW.as_secs(),
+                "Rejecting connection: per-address accept limit reached"
+            );
+        }
+        allowed
+    }
+
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
         self.input_session_sink
             .set_keyboard_layout(info.keyboard_layout);
