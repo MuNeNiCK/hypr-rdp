@@ -1,11 +1,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use serde::Deserialize;
 
 use crate::audio::AudioMode;
-use crate::capture::CaptureMode;
+use crate::capture::{CaptureMode, WLR_FRAME_STALL_TIMEOUT};
 use crate::egfx::{
     EgfxCodecPolicy, H264BackendPolicy, H264RateControl, DEFAULT_MAX_FRAMES_IN_FLIGHT,
 };
@@ -121,6 +122,10 @@ struct Args {
     #[arg(long)]
     capture_mode: Option<String>,
 
+    /// Recheck a quiet WLR output after sending changed pixels over EGFX (ms, 0 disables)
+    #[arg(long)]
+    wlr_quiet_refresh_ms: Option<u64>,
+
     /// H.264 encoder bitrate in bps
     #[arg(long)]
     bitrate: Option<u32>,
@@ -204,6 +209,7 @@ struct ConfigFile {
     resolution: Option<String>,
     scale: Option<f64>,
     capture_mode: Option<String>,
+    wlr_quiet_refresh_ms: Option<u64>,
     bitrate: Option<u32>,
     quality: Option<u8>,
     rate_control: Option<String>,
@@ -485,7 +491,10 @@ impl RuntimeConfig {
             .unwrap_or(DEFAULT_FILE_TRANSFER_MAX_ENTRIES);
 
         let resolution = parse_resolution(&resolution_str)?;
-        let capture_mode = parse_capture_mode(&capture_mode_str)?;
+        let capture_mode = parse_capture_mode(
+            &capture_mode_str,
+            args.wlr_quiet_refresh_ms.or(config.wlr_quiet_refresh_ms),
+        )?;
 
         if quality > 51 {
             anyhow::bail!("quality must be 0-51");
@@ -635,10 +644,19 @@ fn parse_rate_control(s: &str) -> anyhow::Result<H264RateControl> {
     }
 }
 
-fn parse_capture_mode(s: &str) -> anyhow::Result<CaptureMode> {
+fn parse_capture_mode(s: &str, quiet_ms: Option<u64>) -> anyhow::Result<CaptureMode> {
     match s {
         "ext" => Ok(CaptureMode::Ext),
-        "wlr" => Ok(CaptureMode::Wlr),
+        "wlr" => {
+            let quiet_refresh = quiet_ms.filter(|&ms| ms != 0).map(Duration::from_millis);
+            if quiet_refresh.is_some_and(|delay| delay >= WLR_FRAME_STALL_TIMEOUT) {
+                anyhow::bail!(
+                    "wlr_quiet_refresh_ms must be below {} ms (0 disables it)",
+                    WLR_FRAME_STALL_TIMEOUT.as_millis()
+                );
+            }
+            Ok(CaptureMode::Wlr { quiet_refresh })
+        }
         other => anyhow::bail!("unknown capture mode '{}', expected 'ext' or 'wlr'", other),
     }
 }
@@ -1153,9 +1171,48 @@ mod tests {
 
     #[test]
     fn parses_capture_mode_values() {
-        assert_eq!(parse_capture_mode("wlr").unwrap(), CaptureMode::Wlr);
-        assert_eq!(parse_capture_mode("ext").unwrap(), CaptureMode::Ext);
-        assert!(parse_capture_mode("invalid").is_err());
+        assert_eq!(
+            parse_capture_mode("wlr", None).unwrap(),
+            CaptureMode::Wlr {
+                quiet_refresh: None
+            }
+        );
+        assert_eq!(
+            parse_capture_mode("ext", Some(100)).unwrap(),
+            CaptureMode::Ext
+        );
+        assert!(parse_capture_mode("invalid", None).is_err());
+    }
+
+    #[test]
+    fn wlr_quiet_refresh_can_be_enabled_in_toml_and_disabled_by_cli() {
+        let config: ConfigFile = toml::from_str("wlr_quiet_refresh_ms = 100").unwrap();
+        let args = Args::try_parse_from(["hypr-rdp", "--wlr-quiet-refresh-ms", "0"]).unwrap();
+        assert_eq!(
+            parse_capture_mode("wlr", config.wlr_quiet_refresh_ms).unwrap(),
+            CaptureMode::Wlr {
+                quiet_refresh: Some(Duration::from_millis(100))
+            }
+        );
+        assert_eq!(
+            parse_capture_mode(
+                "wlr",
+                args.wlr_quiet_refresh_ms.or(config.wlr_quiet_refresh_ms)
+            )
+            .unwrap(),
+            CaptureMode::Wlr {
+                quiet_refresh: None
+            }
+        );
+    }
+
+    #[test]
+    fn wlr_quiet_refresh_must_precede_stall_recovery() {
+        assert!(parse_capture_mode("wlr", Some(1)).is_ok());
+        assert!(parse_capture_mode("wlr", Some(1999)).is_ok());
+        assert!(parse_capture_mode("wlr", Some(2000)).is_err());
+        assert!(parse_capture_mode("wlr", Some(u64::MAX)).is_err());
+        assert!(toml::from_str::<ConfigFile>("wlr_quiet_refresh_ms = -1").is_err());
     }
 
     #[test]
@@ -1416,10 +1473,10 @@ mod tests {
 
             match token.as_str() {
                 "wlr" | "ext" => {
-                    prop_assert!(parse_capture_mode(&token).is_ok());
+                    prop_assert!(parse_capture_mode(&token, None).is_ok());
                 }
                 _ => {
-                    prop_assert!(parse_capture_mode(&token).is_err());
+                    prop_assert!(parse_capture_mode(&token, None).is_err());
                 }
             }
 

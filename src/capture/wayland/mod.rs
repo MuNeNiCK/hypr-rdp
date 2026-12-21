@@ -419,7 +419,7 @@ fn capture_thread_inner(
             h264_backend,
             pending_initial_resize,
         ),
-        CaptureMode::Wlr => {
+        CaptureMode::Wlr { quiet_refresh } => {
             let screencopy_mgr = state
                 .screencopy_manager
                 .as_ref()
@@ -433,6 +433,7 @@ fn capture_thread_inner(
                 &wl_output,
                 &shm,
                 &screencopy_mgr,
+                quiet_refresh,
                 &output_name,
                 Arc::clone(&output_layout),
                 egfx_shared,
