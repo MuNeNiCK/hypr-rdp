@@ -44,6 +44,7 @@ pub(super) fn capability_avc_support(
             let enabled = !flags.contains(CapabilitiesV107Flags::AVC_DISABLED);
             (enabled, enabled)
         }
+        CapabilitySet::V12_1 { .. } | CapabilitySet::V12_2 { .. } => (false, false),
     };
     let avc444 = match codec_policy {
         EgfxCodecPolicy::Auto | EgfxCodecPolicy::Avc444 => avc444 && !disable_avc444,

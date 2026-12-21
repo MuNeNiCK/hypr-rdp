@@ -128,14 +128,17 @@ mod tests {
         handler.keyboard(KeyboardEvent::Pressed {
             code: 0x5b,
             extended: true,
+            extended1: false,
         });
         handler.keyboard(KeyboardEvent::Pressed {
             code: 0x5b,
             extended: true,
+            extended1: false,
         });
         handler.keyboard(KeyboardEvent::Released {
             code: 0x5b,
             extended: true,
+            extended1: false,
         });
 
         assert!(matches!(
@@ -144,7 +147,8 @@ mod tests {
                 .expect("first"),
             InputCommand::Keyboard(KeyboardEvent::Pressed {
                 code: 0x5b,
-                extended: true
+                extended: true,
+                extended1: false,
             })
         ));
         assert!(matches!(
@@ -153,7 +157,8 @@ mod tests {
                 .expect("second"),
             InputCommand::Keyboard(KeyboardEvent::Pressed {
                 code: 0x5b,
-                extended: true
+                extended: true,
+                extended1: false,
             })
         ));
         assert!(matches!(
@@ -162,7 +167,8 @@ mod tests {
                 .expect("third"),
             InputCommand::Keyboard(KeyboardEvent::Released {
                 code: 0x5b,
-                extended: true
+                extended: true,
+                extended1: false,
             })
         ));
         assert!(
