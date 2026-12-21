@@ -96,11 +96,11 @@ impl DisplayUpdateSender {
                 DisplayUpdate::Bitmap(bitmap) => {
                     state.latest_bitmap = Some(bitmap);
                 }
-                DisplayUpdate::Resize(size) => {
+                update @ (DisplayUpdate::Resize(_) | DisplayUpdate::GraphicsResize(_)) => {
                     // Any unconsumed pre-resize bitmap carries the old desktop
                     // dimensions and must not be delivered after a Resize.
                     state.latest_bitmap = None;
-                    state.control.push_back(DisplayUpdate::Resize(size));
+                    state.control.push_back(update);
                 }
                 other => {
                     state.control.push_back(other);
@@ -289,6 +289,21 @@ mod tests {
         };
         assert_eq!(bitmap.data[0], 3);
         assert_eq!(rx.try_recv().unwrap_err(), TryRecvError::Empty);
+
+        // GraphicsResize must also clear stale pre-resize bitmaps.
+        assert!(tx.send(test_bitmap(4)));
+        assert!(tx.send(DisplayUpdate::GraphicsResize(DesktopSize {
+            width: 1280,
+            height: 720,
+        })));
+        assert_eq!(rx.queued_bitmap_count(), 0);
+        assert!(matches!(
+            rx.recv().await,
+            Some(DisplayUpdate::GraphicsResize(DesktopSize {
+                width: 1280,
+                height: 720,
+            }))
+        ));
     }
 
     #[tokio::test]

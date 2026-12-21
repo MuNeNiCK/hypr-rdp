@@ -268,6 +268,8 @@ fn client_config(password: &str) -> Config {
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
+        redirect_multiple_audio_devices: false,
+        dynamic_time_zone: None,
         enable_audio_capture: false,
         audio_playback_mode: Some(ironrdp_connector::AudioPlaybackMode::Disabled),
         license_cache: None,

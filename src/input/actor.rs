@@ -363,7 +363,11 @@ fn handle_rdp_event(
     event: KeyboardEvent,
 ) {
     match event {
-        KeyboardEvent::Pressed { code, extended } => {
+        KeyboardEvent::Pressed {
+            code,
+            extended,
+            extended1: _,
+        } => {
             if let Some(evdev_key) = keymap::xt_to_evdev(code, extended) {
                 let modifier = is_modifier(evdev_key);
                 if modifier && depressed.holds_modifier(evdev_key) {
@@ -385,7 +389,11 @@ fn handle_rdp_event(
                 tracing::trace!(code, extended, "No evdev mapping for scancode");
             }
         }
-        KeyboardEvent::Released { code, extended } => {
+        KeyboardEvent::Released {
+            code,
+            extended,
+            extended1: _,
+        } => {
             if let Some(evdev_key) = keymap::xt_to_evdev(code, extended) {
                 let modifier = is_modifier(evdev_key);
                 if modifier && !depressed.holds_modifier(evdev_key) {
@@ -585,10 +593,12 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1c,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1d,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::UnicodePressed('A' as u16)),
                 InputCommand::ReleaseHeldKeys,
@@ -636,6 +646,7 @@ mod tests {
             .send(InputCommand::Keyboard(KeyboardEvent::Pressed {
                 code: 0x1c,
                 extended: false,
+                extended1: false,
             }))
             .unwrap();
         drop(commands);
@@ -762,6 +773,7 @@ mod tests {
             vec![InputCommand::Keyboard(KeyboardEvent::Pressed {
                 code: 0x2a,
                 extended: false,
+                extended1: false,
             })],
         );
 
@@ -786,14 +798,17 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x5b,
                     extended: true,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x5b,
                     extended: true,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x5b,
                     extended: true,
+                    extended1: false,
                 }),
             ],
         );
@@ -813,14 +828,17 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1e,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1e,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x1e,
                     extended: false,
+                    extended1: false,
                 }),
             ],
         );
@@ -837,6 +855,7 @@ mod tests {
             vec![InputCommand::Keyboard(KeyboardEvent::Released {
                 code: 0x2a,
                 extended: false,
+                extended1: false,
             })],
         );
 
@@ -853,12 +872,14 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::UnicodePressed('A' as u16)),
                 InputCommand::Keyboard(KeyboardEvent::UnicodeReleased('A' as u16)),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
             ],
         );
@@ -881,11 +902,13 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::UnicodeReleased('A' as u16)),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
             ],
         );
@@ -956,6 +979,7 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1d,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Mouse(MouseEvent::Button {
                     x: 0,
@@ -1031,6 +1055,7 @@ mod tests {
             vec![InputCommand::Keyboard(KeyboardEvent::Pressed {
                 code: 0x1e,
                 extended: false,
+                extended1: false,
             })],
         );
 
@@ -1077,10 +1102,12 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x5b,
                     extended: true,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x1e,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::empty())),
             ],
@@ -1131,6 +1158,7 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::UnicodePressed('A' as u16)),
                 InputCommand::Keyboard(KeyboardEvent::Synchronize(SynchronizeFlags::empty())),
@@ -1170,18 +1198,22 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x38,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x38,
                     extended: false,
+                    extended1: false,
                 }),
             ],
         );
@@ -1491,6 +1523,7 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::ApplyKeymap {
                     keymap_data: german,
@@ -1499,10 +1532,12 @@ mod tests {
                 InputCommand::Keyboard(KeyboardEvent::Pressed {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
                 InputCommand::Keyboard(KeyboardEvent::Released {
                     code: 0x2a,
                     extended: false,
+                    extended1: false,
                 }),
             ],
         );
