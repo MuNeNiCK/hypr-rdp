@@ -152,9 +152,11 @@ locking, wait for a transfer to finish before copying another selection.
 Run commands when a session starts and ends:
 
 ```toml
-on_session_start = "hyprctl dispatch dpms off eDP-1"
-on_session_end = "hyprctl dispatch dpms on eDP-1"
+on_session_start = "hyprctl dispatch 'hl.dsp.dpms({ action = \"off\", monitor = \"eDP-1\" })'"
+on_session_end = "hyprctl dispatch 'hl.dsp.dpms({ action = \"on\", monitor = \"eDP-1\" })'"
 ```
+
+On Hyprland 0.54–0.56, use `"hyprctl dispatch dpms off eDP-1"` and `"hyprctl dispatch dpms on eDP-1"` instead.
 
 Commands run as the hypr-rdp user through `/bin/sh -c`, after session establishment
 and on disconnect (including service stop). They run in order, waiting up to
