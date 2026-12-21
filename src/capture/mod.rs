@@ -30,13 +30,14 @@ pub(crate) use wayland::HeadlessOutputGuard;
 const H264_SOFTWARE_MAX_LONG_DIMENSION: u32 = 3840;
 const H264_SOFTWARE_MAX_SHORT_DIMENSION: u32 = 2160;
 const DISPLAYCONTROL_MAX_PRESENTATION_AREA: u64 = 3840 * 2400;
+pub(crate) const WLR_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
     /// ext-image-copy-capture-v1
     Ext,
     /// wlr-screencopy-v1
-    Wlr,
+    Wlr { quiet_refresh: Option<Duration> },
 }
 
 /// Inner state for display capture. Held behind Arc<Mutex<>> so that
@@ -714,7 +715,7 @@ impl HyprDisplay {
 
         let protocol_name = match capture_mode {
             CaptureMode::Ext => "ext-image-copy-capture-v1",
-            CaptureMode::Wlr => "wlr-screencopy-v1",
+            CaptureMode::Wlr { .. } => "wlr-screencopy-v1",
         };
         tracing::info!(
             width = capture_info.width,

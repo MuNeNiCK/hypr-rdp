@@ -17,12 +17,40 @@ use crate::capture::frame::{FramePacer, FrameProcessor};
 use crate::capture::scale::{
     output_downscaling_generation_action, prepare_presentation_frame, presentation_frame_shape,
 };
+use crate::capture::WLR_FRAME_STALL_TIMEOUT;
 use crate::egfx::{EgfxShared, H264BackendPolicy, H264RateControl};
 use crate::input::SharedOutputLayout;
 
-const WLR_FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(2);
-
 const WLR_EMPTY_DAMAGE_FULL_SCAN_INTERVAL: Duration = Duration::from_millis(500);
+
+// A compositor can commit the last update of a burst between Ready and our
+// next copy_with_damage request. Recheck after a quiet interval, once per
+// new EGFX frame. A check with no pixel changes must not schedule itself.
+struct QuietRefresh {
+    interval: Option<Duration>,
+    checked_through: u64,
+}
+
+impl QuietRefresh {
+    fn new(interval: Option<Duration>) -> Self {
+        Self {
+            interval,
+            checked_through: 0,
+        }
+    }
+
+    fn remaining(&mut self, elapsed: Duration, queued: u64) -> Option<Duration> {
+        let interval = self.interval?;
+        if self.checked_through == queued {
+            return None;
+        }
+        let remaining = interval.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            self.checked_through = queued;
+        }
+        Some(remaining)
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct BufferParametersChanged;
@@ -97,6 +125,7 @@ pub(super) fn capture_loop_wlr(
     output: &wl_output::WlOutput,
     shm: &wl_shm::WlShm,
     screencopy_mgr: &zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    quiet_refresh: Option<Duration>,
     output_name: &str,
     output_layout: Arc<SharedOutputLayout>,
     egfx_shared: Option<Arc<EgfxShared>>,
@@ -252,12 +281,15 @@ pub(super) fn capture_loop_wlr(
     // whole wait: the next capture writes into the other buffer).
     let mut deferred: Option<crate::capture::scale::PreparedPresentationFrame<'_>> = None;
     let mut tx_closed = false;
+    let mut refresh = QuietRefresh::new(quiet_refresh);
+    let mut plain_copy = false;
 
     loop {
         // Save completed frame state
         let completed_failed = state.frame_failed;
         let completed_idx = cap_idx;
         let completed_damage_regions = state.damage_regions.clone();
+        let completed_plain_copy = std::mem::take(&mut plain_copy);
         frame.destroy();
 
         // The next request may reuse the mmap backing a pacer-deferred frame.
@@ -283,7 +315,13 @@ pub(super) fn capture_loop_wlr(
             failed_streak = 0;
             // A fresh frame supersedes anything the pacer previously skipped.
             deferred = None;
-            let mut damage_regions = completed_damage_regions;
+            // Plain copy has no Damage events. Check the entire image against
+            // the last sent frame so only changed tiles reach the encoder.
+            let mut damage_regions = if completed_plain_copy {
+                vec![(0, 0, width as i32, height as i32)]
+            } else {
+                completed_damage_regions
+            };
             let promoted_full_scan = promote_empty_damage_to_full_scan_if_due(
                 &mut damage_regions,
                 proc.sent_first_frame,
@@ -364,7 +402,29 @@ pub(super) fn capture_loop_wlr(
 
         // Wait for next frame to complete (poll-based for responsive shutdown)
         while !state.frame_ready && !state.frame_failed {
-            poll_dispatch(event_queue, state, POLL_TIMEOUT_MS)?;
+            let delay = egfx_shared
+                .as_ref()
+                .filter(|shared| {
+                    quiet_refresh.is_some() && buffer_sent && !plain_copy && shared.is_ready()
+                })
+                .and_then(|shared| {
+                    refresh.remaining(
+                        wait_started.elapsed(),
+                        shared.frame_flow_snapshot().total_queued_frames,
+                    )
+                });
+            if delay == Some(Duration::ZERO) {
+                frame.destroy();
+                frame = start_wlr_frame(conn, state, qh, output, screencopy_mgr)?;
+                plain_copy = true;
+                buffer_sent = false;
+                wait_started = Instant::now();
+                continue;
+            }
+            let poll_ms = delay.map_or(POLL_TIMEOUT_MS, |d| {
+                d.as_millis().clamp(1, POLL_TIMEOUT_MS as u128) as i32
+            });
+            poll_dispatch(event_queue, state, poll_ms)?;
             // Flush a pacer-skipped frame once the pacing window opens; on a
             // static screen no further capture completes to deliver it.
             if let Some(pending) = deferred.as_ref() {
@@ -403,12 +463,16 @@ pub(super) fn capture_loop_wlr(
                     frame.destroy();
                     return Err(BufferParametersChanged.into());
                 }
-                frame.copy_with_damage(buffers[cap_idx]);
+                if plain_copy {
+                    frame.copy(buffers[cap_idx]);
+                } else {
+                    frame.copy_with_damage(buffers[cap_idx]);
+                }
                 conn.flush().context("Wayland flush failed")?;
                 buffer_sent = true;
                 wait_started = Instant::now();
             }
-            if state.should_stop() {
+            if state.should_stop() || state.frame_ready || state.frame_failed {
                 break;
             }
             if wlr_frame_wait_stalled(wait_started, Instant::now()) {
@@ -442,6 +506,21 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn quiet_refresh_rearms_only_after_new_pixels_are_queued() {
+        let interval = Duration::from_millis(75);
+        assert_eq!(super::QuietRefresh::new(None).remaining(interval, 1), None);
+        let mut refresh = super::QuietRefresh::new(Some(interval));
+        assert_eq!(refresh.remaining(interval, 0), None);
+        assert_eq!(
+            refresh.remaining(Duration::from_millis(25), 3),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(refresh.remaining(interval, 4), Some(Duration::ZERO));
+        assert_eq!(refresh.remaining(interval * 40, 4), None);
+        assert_eq!(refresh.remaining(interval * 2, 5), Some(Duration::ZERO));
+    }
 
     #[test]
     fn wlr_frame_wait_stall_threshold_is_mechanical() {

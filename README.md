@@ -98,6 +98,7 @@ username = "user"
 password = "pass"
 # domain = "EXAMPLE"
 fps = 30
+# wlr_quiet_refresh_ms = 50
 # resolution = "1920x1080"
 # scale = 2
 # output = "DP-1"
@@ -125,6 +126,7 @@ Run `hypr-rdp --help` for all options.
 | `-d`, `--domain` | Separate NTLM domain for configured credentials | unset |
 | `--pam-service` | PAM service name | `hypr-rdp` |
 | `--capture-mode` | `wlr` or `ext` capture protocol | `wlr` |
+| `--wlr-quiet-refresh-ms` | Check for a missed final update after 1–1999 ms of quiet (WLR with EGFX only). Set to 0 to disable. | `0` |
 | `--egfx-codec` | `avc420`, experimental `avc444`, `auto`, or `clearcodec` (lossless, damage-only ClearCodec instead of H.264 for EGFX clients) | `avc420` |
 | `--h264-backend` | `auto`, `software`, or `vaapi` | `auto` |
 | `--bitrate` | Video bitrate in bits/s | `10000000` |
@@ -137,6 +139,15 @@ Run `hypr-rdp --help` for all options.
 | `--file-transfer-mode` | `both`, `to-client`, `to-server`, or `off`; directions are relative to the RDP client | `both` |
 | `--file-transfer-max-entries` | Selection entry budget, including skipped entries; maximum `100000` | `10000` |
 | `--file-transfer-max-chunk-bytes` | Maximum bytes per read request | `8388608` |
+
+If the last change to a terminal or workspace indicator appears only after
+another redraw, try `wlr_quiet_refresh_ms = 50` and restart hypr-rdp. After
+an update has been queued and the screen goes quiet, the server requests a
+fresh copy and compares it with the last frame sent. An unchanged copy
+does not trigger another check. This costs an extra capture and comparison
+after a burst of activity. A longer interval, such as 100 ms, can avoid
+extra checks during short pauses between updates. The two-second recovery
+timeout still applies to stalled requests.
 
 Clipboard file transfer copies files or folders in either file manager and
 pastes them into the other; the RDP client must support clipboard file
