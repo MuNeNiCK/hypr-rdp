@@ -165,6 +165,20 @@ and on disconnect (including service stop). They run in order, waiting up to
 For screen blanking, name a local monitor that is not being captured. Blanking
 all outputs or the captured output also interrupts the remote display.
 
+Note that `dpms off` only blanks the panel; the monitor stays in Hyprland's
+layout, so focus and new windows can still land on it. When using the managed
+headless output and you want all workspaces and windows on the RDP screen,
+disable the local monitor instead of blanking it:
+
+```toml
+on_session_start = "hyprctl eval 'hl.monitor({ output = \"eDP-1\", disabled = true })'"
+on_session_end = "hyprctl eval 'hl.monitor({ output = \"eDP-1\", mode = \"preferred\", position = \"auto\", scale = \"auto\" })'"
+```
+
+On Hyprland 0.54–0.56, use `"hyprctl keyword monitor eDP-1,disable"` and
+`"hyprctl keyword monitor eDP-1,preferred,auto,auto"` (or your desktop's own
+monitor toggle script if you use custom monitor settings).
+
 ## License
 
 MIT
