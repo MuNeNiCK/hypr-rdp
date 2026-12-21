@@ -280,8 +280,21 @@ fn layout_from_monitors(
         let y = required_i64(m, "y")?;
         let w = required_i64(m, "width")?;
         let h = required_i64(m, "height")?;
-        if w <= 0 || h <= 0 {
+        if w < 0 || h < 0 {
             bail!("monitor '{}' has invalid dimensions: {}x{}", name, w, h);
+        }
+        if w == 0 || h == 0 {
+            if name == output_name {
+                bail!("monitor '{}' has invalid dimensions: {}x{}", name, w, h);
+            }
+            tracing::warn!(
+                monitor = name,
+                width = w,
+                height = h,
+                target_output = output_name,
+                "Ignoring unrelated monitor with zero dimensions while computing input layout"
+            );
+            continue;
         }
         min_x = min_x.min(x);
         min_y = min_y.min(y);
@@ -355,6 +368,41 @@ mod tests {
 
         assert!(layout_from_monitors(&zero_width, "hypr-rdp-1").is_err());
         assert!(layout_from_monitors(&negative_height, "hypr-rdp-1").is_err());
+    }
+
+    #[test]
+    fn layout_parser_ignores_non_target_monitor_with_zero_dimensions() {
+        let monitors = json!([
+            { "name": "HDMI-A-1", "x": -1920, "y": 0, "width": 0, "height": 0 },
+            { "name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080 },
+            { "name": "hypr-rdp", "x": 1920, "y": 0, "width": 2560, "height": 1440 }
+        ]);
+
+        assert_eq!(
+            layout_from_monitors(&monitors, "hypr-rdp").expect("layout ignores 0x0 other monitor"),
+            (2560, 1440, 4480, 1440, 1920, 0)
+        );
+
+        let partial_zero = json!([
+            { "name": "HDMI-A-1", "x": 0, "y": -1080, "width": 1920, "height": 0 },
+            { "name": "hypr-rdp", "x": 0, "y": 0, "width": 1920, "height": 1080 }
+        ]);
+
+        assert_eq!(
+            layout_from_monitors(&partial_zero, "hypr-rdp")
+                .expect("layout ignores partial-zero other monitor"),
+            (1920, 1080, 1920, 1080, 0, 0)
+        );
+    }
+
+    #[test]
+    fn layout_parser_rejects_non_target_monitor_with_negative_dimensions() {
+        let monitors = json!([
+            { "name": "HDMI-A-1", "x": 0, "y": 0, "width": -1, "height": 1080 },
+            { "name": "hypr-rdp", "x": 1920, "y": 0, "width": 1920, "height": 1080 }
+        ]);
+
+        assert!(layout_from_monitors(&monitors, "hypr-rdp").is_err());
     }
 
     #[test]
