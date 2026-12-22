@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.11] - 2026-12-22
+
+### Changed
+
+- Updated IronRDP to upstream `a150b280`, pulling in `Devolutions/IronRDP#2695` along with upstream security and protocol hardening fixes (credential zeroization, bounded DVC/DisplayControl/rdpsnd reassembly, uniform NLA logon failure responses, invalid AVC region rejection, and EGFX V12.1/V12.2 capability handling), and updated the Nix `cargoHash`.
+- Updated the `README.md` session hooks examples to Hyprland 0.57+ Lua syntax and documented disabling the local monitor instead of `dpms off` when using the managed headless output.
+
+### Fixed
+
+- Fixed `DisplayControl` resizes being reverted back to the initial connection size during IronRDP Deactivation-Reactivation (`#155`), and cleared stale pre-resize legacy bitmaps on `DisplayUpdate::GraphicsResize`.
+- Fixed live RDP sessions dropping when an unrelated physical monitor transiently reports zero dimensions (for example during a monitor KVM switch) by skipping unrelated zero-sized monitors during input layout refresh (`#157`).
+
 ## [0.1.10] - 2026-12-12
 
 ### Changed
