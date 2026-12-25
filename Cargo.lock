@@ -1493,6 +1493,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "ironrdp-rdpeai",
  "ironrdp-rdpsnd",
  "ironrdp-server",
  "ironrdp-svc",

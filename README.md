@@ -3,7 +3,7 @@
 Native RDP server for Hyprland.
 
 - H.264 video with VA-API acceleration and automatic software fallback
-- PipeWire audio forwarding
+- PipeWire audio forwarding and optional client microphone redirection
 - Keyboard and mouse input
 - Bidirectional text and image clipboard sync
 - Bidirectional clipboard file transfer
@@ -102,6 +102,7 @@ fps = 30
 # scale = 2
 # output = "DP-1"
 # audio_mode = "mirror"
+# microphone = true
 # keyboard_layout_policy = "compositor"
 ```
 
@@ -132,6 +133,7 @@ Run `hypr-rdp --help` for all options.
 | `--rate-control` | `vbr` or `cqp` | `vbr` |
 | `--fps` | Maximum frame rate | `30` |
 | `--audio-mode` | `redirect` to RDP, `mirror` local playback, or `off` | `redirect` |
+| `--microphone` | Request client microphone redirection over MS-RDPEAI. Use `--microphone=false` to override the config | `false` |
 | `--keyboard-layout-policy` | `client` layout or existing `compositor` keymap | `client` |
 | `--config` | Config file path | `~/.config/hypr-rdp/config.toml` |
 | `--file-transfer-mode` | `both`, `to-client`, `to-server`, or `off`; directions are relative to the RDP client | `both` |
@@ -146,6 +148,24 @@ locking, an active paste can keep reading its original selection after another
 selection is copied. Up to four replaced inbound selections are retained until
 their locks are released; older selections are cancelled at that limit. Without
 locking, wait for a transfer to finish before copying another selection.
+
+### Client microphone
+
+Set `microphone = true` in the server config or pass `--microphone`. Enable
+microphone redirection in the RDP client and reconnect. For Windows App on
+macOS, edit the PC and select **Devices & Audio → Microphone**. Select
+**RDP Microphone** as the input in the Linux application.
+
+The server requires authentication and the client's audio capture flag. The
+PipeWire source appears after the client negotiates a supported PCM format.
+Client capture starts when a Linux application begins reading **RDP Microphone**.
+It stops after the last reader closes and can start again when an application
+reopens the source. The source is removed when the RDP session disconnects.
+
+On macOS, grant Windows App microphone access in **System Settings → Privacy &
+Security → Microphone** if prompted. Any application with access to the server's
+PipeWire session can read the virtual source. Microphone redirection is disabled
+by default and is independent of the `audio_mode` playback setting.
 
 ### Session hooks
 

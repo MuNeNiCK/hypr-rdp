@@ -25,7 +25,7 @@ rustPlatform.buildRustPackage {
 
   src = lib.cleanSource ../..;
 
-  cargoHash = "sha256-RD8TZPoeTrTCaxSq5DAbiB2mH+06Pp2p/7c93L4gFQg=";
+  cargoHash = "sha256-s5+vQ5NC2OkaCwGGqXvyqDRGOc76h4Hnw09NYLQS6PE=";
 
   nativeBuildInputs = [
     pkg-config
