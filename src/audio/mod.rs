@@ -6,6 +6,7 @@
 
 mod backend;
 mod format;
+pub(crate) mod microphone;
 mod pipewire;
 mod routing;
 

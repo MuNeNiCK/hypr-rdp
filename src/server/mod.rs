@@ -54,6 +54,7 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
         egfx_codec,
         keyboard_layout_policy,
         audio_mode,
+        microphone,
         h264_backend,
         resolution_fixed,
         output,
@@ -105,6 +106,10 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
     let session_hooks =
         session_hooks_from_config(on_session_start, on_session_end, Some(hyprland_instance));
 
+    let handler = ClientConnectionHandler::new(input_session_sink, session_hooks)
+        .with_display_session(Box::new(display_handle.session_sink()));
+    let mic_consent = microphone.then(|| handler.microphone.clone());
+
     let builder = RdpServer::builder().with_addr(bind);
 
     let (cert_path, key_path) = tls::resolve_tls_paths(cert.as_deref(), key.as_deref())?;
@@ -126,14 +131,17 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
         .with_display_handler(display)
         .with_credential_validator(authentication.validator)
         .with_connection_policy(security_mode.connection_policy())
-        .with_connection_handler(Some(Box::new(
-            ClientConnectionHandler::new(input_session_sink, session_hooks)
-                .with_display_session(Box::new(display_handle.session_sink())),
-        )))
+        .with_connection_handler(Some(Box::new(handler)))
         .with_gfx_factory(Some(Box::new(gfx_factory)))
         .with_cliprdr_factory(Some(Box::new(cliprdr_factory)))
-        .with_sound_factory(sound_factory)
-        .build();
+        .with_sound_factory(sound_factory);
+    if let Some(consent) = &mic_consent {
+        server = server.with_dynamic_channel_factory(consent.factory());
+    }
+    let mut server = server.build();
+    if let Some(consent) = mic_consent {
+        consent.set_sender(server.event_sender().clone());
+    }
 
     server.set_credentials(authentication.credentials);
 
@@ -183,6 +191,7 @@ struct ClientConnectionHandler {
     input_session_sink: Box<dyn RdpInputSessionSink>,
     session_hooks: Option<SessionHooks>,
     display_session: Option<Box<dyn DisplaySessionSink>>,
+    microphone: crate::audio::microphone::ClientConsent,
 }
 
 impl ClientConnectionHandler {
@@ -194,6 +203,7 @@ impl ClientConnectionHandler {
             input_session_sink,
             session_hooks,
             display_session: None,
+            microphone: Default::default(),
         }
     }
 
@@ -205,6 +215,7 @@ impl ClientConnectionHandler {
 
 impl ConnectionHandler for ClientConnectionHandler {
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        self.microphone.update(info.client_info_flags);
         self.input_session_sink
             .set_keyboard_layout(info.keyboard_layout);
         if let Some(display) = &mut self.display_session {
@@ -224,6 +235,7 @@ impl ConnectionHandler for ClientConnectionHandler {
         _duration: Duration,
         _error: Option<&ServerError>,
     ) -> PostConnectionAction {
+        self.microphone.reset();
         self.input_session_sink.session_ended();
         if let Some(hooks) = &mut self.session_hooks {
             hooks.session_ended();

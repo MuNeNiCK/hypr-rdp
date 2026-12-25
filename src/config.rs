@@ -154,6 +154,10 @@ struct Args {
     #[arg(long)]
     audio_mode: Option<String>,
 
+    /// Accept client microphone audio as a PipeWire source (off by default)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    microphone: Option<bool>,
+
     /// H.264 encoder backend: "auto" (default), "software", or "vaapi"
     #[arg(long)]
     h264_backend: Option<String>,
@@ -212,6 +216,7 @@ struct ConfigFile {
     egfx_codec: Option<String>,
     keyboard_layout_policy: Option<String>,
     audio_mode: Option<String>,
+    microphone: Option<bool>,
     h264_backend: Option<String>,
     output: Option<String>,
     on_session_start: Option<String>,
@@ -282,6 +287,7 @@ pub struct RuntimeConfig {
     pub egfx_codec: EgfxCodecPolicy,
     pub keyboard_layout_policy: KeyboardLayoutPolicy,
     pub audio_mode: AudioMode,
+    pub microphone: bool,
     pub h264_backend: H264BackendPolicy,
     pub resolution_fixed: bool,
     pub output: Option<String>,
@@ -471,6 +477,7 @@ impl RuntimeConfig {
             config.keyboard_layout_policy,
         )?;
         let audio_mode = resolve_audio_mode(args.audio_mode, config.audio_mode)?;
+        let microphone = resolve_microphone(args.microphone, config.microphone, &authentication)?;
         let h264_backend = resolve_h264_backend_policy(args.h264_backend, config.h264_backend)?;
         let output = args.output.or(config.output);
         let on_session_start = args.on_session_start.or(config.on_session_start);
@@ -517,6 +524,7 @@ impl RuntimeConfig {
             egfx_codec,
             keyboard_layout_policy,
             audio_mode,
+            microphone,
             h264_backend,
             resolution_fixed,
             output,
@@ -709,6 +717,18 @@ fn resolve_keyboard_layout_policy(
         .or(config_value)
         .unwrap_or_else(default_keyboard_layout_policy_name);
     parse_keyboard_layout_policy(&value)
+}
+
+fn resolve_microphone(
+    cli: Option<bool>,
+    config: Option<bool>,
+    auth: &AuthConfig,
+) -> anyhow::Result<bool> {
+    let enabled = cli.or(config).unwrap_or(false);
+    if enabled && matches!(auth, AuthConfig::None) {
+        anyhow::bail!("microphone redirection requires authentication");
+    }
+    Ok(enabled)
 }
 
 fn resolve_audio_mode(
@@ -1176,6 +1196,21 @@ mod tests {
             compositor.keyboard_layout_policy.as_deref(),
             Some("compositor")
         );
+    }
+
+    #[test]
+    fn microphone_is_opt_in_and_cli_can_disable_it() {
+        let auth = AuthConfig::Pam {
+            service: "login".into(),
+        };
+        assert!(!resolve_microphone(None, None, &auth).unwrap());
+        let config: ConfigFile = toml::from_str("microphone = true").unwrap();
+        assert!(resolve_microphone(None, config.microphone, &auth).unwrap());
+        let args = Args::try_parse_from(["hypr-rdp", "--microphone", "false"]).unwrap();
+        assert!(!resolve_microphone(args.microphone, config.microphone, &auth).unwrap());
+        let args = Args::try_parse_from(["hypr-rdp", "--microphone"]).unwrap();
+        assert!(resolve_microphone(args.microphone, Some(false), &auth).unwrap());
+        assert!(resolve_microphone(args.microphone, None, &AuthConfig::None).is_err());
     }
 
     #[test]
