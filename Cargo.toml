@@ -23,6 +23,7 @@ ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150
 ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
 ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
+ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
 ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
 ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
 ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a150b280e2ff1ec5dd0ea8fe3f3491c29c7cf842" }
@@ -43,8 +44,8 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable", "stagi
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-scanner = "0.31"
 
-# PipeWire audio capture
-pipewire = "0.9"
+# PipeWire audio capture and microphone source
+pipewire = { version = "0.9", features = ["v0_3_49"] }
 
 # System
 libc = "0.2"
