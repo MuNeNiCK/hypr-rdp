@@ -1,3 +1,4 @@
+mod client_display;
 mod config_reload;
 mod damage;
 #[cfg(feature = "vaapi")]
@@ -58,6 +59,7 @@ struct HyprDisplayInner {
     fps: u32,
     output: Option<String>,
     headless_scale: f64,
+    follow_client_display: bool,
     resolution_fixed: bool,
     stop_flag: Arc<AtomicBool>,
     capture_handle: Option<std::thread::JoinHandle<()>>,
@@ -69,6 +71,7 @@ struct HyprDisplayInner {
     /// Startup geometry a managed headless output returns to once its session
     /// ends. `None` for a physical output, which hypr-rdp never resizes.
     idle_resolution: Option<(u32, u32)>,
+    idle_scale: Option<f64>,
     /// Re-applies the managed headless monitor rule after Hyprland config
     /// reloads. `None` for physical outputs and unit-test fixtures.
     reload_watcher: Option<config_reload::ManagedHeadlessReloadWatcher>,
@@ -152,9 +155,13 @@ impl HyprDisplayHandle {
     }
 
     async fn restore_after_session(&self, epoch: u64) {
+        let resize_output = {
+            let inner = self.inner.lock().await;
+            output_resizer(inner.output.is_some(), inner.follow_client_display)
+        };
         self.restore_after_session_with(
             epoch,
-            resize_headless_output,
+            resize_output,
             SharedOutputLayout::update_from_output_with_presentation,
         )
         .await;
@@ -184,7 +191,11 @@ impl HyprDisplayHandle {
             let Some((width, height)) = inner.idle_resolution else {
                 return;
             };
-            if inner.resolution == (width, height) && !inner.output_size_unconfirmed {
+            let scale = inner.idle_scale.unwrap_or(inner.headless_scale);
+            if inner.resolution == (width, height)
+                && inner.headless_scale == scale
+                && !inner.output_size_unconfirmed
+            {
                 return;
             }
             let decision = ResizeDecision {
@@ -194,9 +205,10 @@ impl HyprDisplayHandle {
             };
             let mut resize_headless = resize_headless;
             let mut refresh_layout = refresh_layout;
-            if apply_resize_decision_with(
+            if apply_resize_decision_at_scale_with(
                 &mut inner,
                 decision,
+                scale,
                 &mut resize_headless,
                 &mut refresh_layout,
             )
@@ -248,7 +260,7 @@ impl HyprDisplayHandle {
     }
 }
 
-/// Re-apply the current managed headless output's monitor rule after a
+/// Re-apply a managed or opted-in headless output's current monitor rule after a
 /// Hyprland config reload, without emitting a client resize or resetting EGFX.
 ///
 /// Serializes on `resize_gate`, releases the `inner` lock across blocking IPC,
@@ -266,7 +278,7 @@ fn reapply_managed_headless_after_reload_with(
     };
     let gate = {
         let inner = inner_arc.blocking_lock();
-        if inner.closed || inner.output.is_some() {
+        if inner.closed || (inner.output.is_some() && !inner.follow_client_display) {
             return false;
         }
         Arc::clone(&inner.resize_gate)
@@ -274,7 +286,7 @@ fn reapply_managed_headless_after_reload_with(
     let _permit = gate.blocking_lock();
     let (output_name, width, height, scale) = {
         let mut inner = inner_arc.blocking_lock();
-        if inner.closed || inner.output.is_some() {
+        if inner.closed || (inner.output.is_some() && !inner.follow_client_display) {
             return false;
         }
         inner.output_size_unconfirmed = true;
@@ -323,6 +335,17 @@ fn reapply_managed_headless_after_reload_with(
         "Re-applied managed headless output after Hyprland config reload"
     );
     true
+}
+
+fn output_resizer(
+    external_output: bool,
+    follow_client_display: bool,
+) -> fn(&str, u32, u32, f64) -> Result<()> {
+    match (external_output, follow_client_display) {
+        (true, true) => client_display::resize_output,
+        (false, true) => client_display::resize_managed_output,
+        (_, false) => resize_headless_output,
+    }
 }
 
 fn resize_headless_output(output_name: &str, width: u32, height: u32, scale: f64) -> Result<()> {
@@ -412,11 +435,12 @@ fn reconcile_resize_decision(
     decision: Option<ResizeDecision>,
 ) -> Option<ResizeDecision> {
     decision.or_else(|| {
-        (inner.output.is_none() && inner.output_size_unconfirmed).then_some(ResizeDecision {
-            target: ResizeTarget::ManagedHeadlessOutput,
-            width: inner.resolution.0,
-            height: inner.resolution.1,
-        })
+        ((inner.output.is_none() || inner.follow_client_display) && inner.output_size_unconfirmed)
+            .then_some(ResizeDecision {
+                target: ResizeTarget::ManagedHeadlessOutput,
+                width: inner.resolution.0,
+                height: inner.resolution.1,
+            })
     })
 }
 
@@ -581,24 +605,54 @@ fn apply_resize_decision_with(
     mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
     mut refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()>,
 ) -> Option<DesktopSize> {
+    let scale = inner.headless_scale;
+    apply_resize_decision_at_scale_with(
+        inner,
+        decision,
+        scale,
+        &mut resize_headless,
+        &mut refresh_layout,
+    )
+}
+
+fn apply_resize_decision_at_scale_with(
+    inner: &mut HyprDisplayInner,
+    decision: ResizeDecision,
+    scale: f64,
+    mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
+    mut refresh_layout: impl FnMut(&SharedOutputLayout, &str, (u32, u32)) -> Result<()>,
+) -> Option<DesktopSize> {
+    let scale =
+        if inner.follow_client_display && decision.target == ResizeTarget::ManagedHeadlessOutput {
+            match client_display::normalize_scale(decision.width, decision.height, scale) {
+                Ok(scale) => scale,
+                Err(error) => {
+                    tracing::warn!(%error, "Client geometry has no valid compositor scale");
+                    return None;
+                }
+            }
+        } else {
+            scale
+        };
     match decision.target {
         ResizeTarget::ManagedHeadlessOutput => {
             inner.output_size_unconfirmed = true;
-            if let Err(e) = resize_headless(
-                &inner.output_name,
-                decision.width,
-                decision.height,
-                inner.headless_scale,
-            ) {
+            if let Err(e) =
+                resize_headless(&inner.output_name, decision.width, decision.height, scale)
+            {
                 tracing::warn!("Failed to resize headless output: {}", e);
                 None
             } else {
-                apply_presentation_state_with(
+                let result = apply_presentation_state_with(
                     inner,
                     decision.width,
                     decision.height,
                     |layout, name, presentation| refresh_layout(layout, name, presentation),
-                )
+                );
+                if result.is_some() {
+                    inner.headless_scale = scale;
+                }
+                result
             }
         }
         ResizeTarget::PhysicalPresentation => apply_presentation_state_with(
@@ -613,6 +667,7 @@ fn apply_resize_decision_with(
 /// RdpServerDisplay implementation that delegates to HyprDisplayInner.
 pub struct HyprDisplay {
     inner: Arc<Mutex<HyprDisplayInner>>,
+    resize_output: fn(&str, u32, u32, f64) -> Result<()>,
 }
 
 impl HyprDisplay {
@@ -620,6 +675,7 @@ impl HyprDisplay {
     pub async fn new(
         resolution: (u32, u32),
         headless_scale: f64,
+        follow_client_display: bool,
         capture_mode: CaptureMode,
         egfx_shared: Arc<EgfxShared>,
         output_layout: Arc<SharedOutputLayout>,
@@ -684,6 +740,17 @@ impl HyprDisplay {
 
         let capture_info = wayland::output_info(&output_name)
             .context("failed to get initial output dimensions")?;
+        // Validate the backend, not its name, before enabling any mutation.
+        // Explicit outputs remain externally owned: no guard, idle restoration
+        // or position changes; opt-in geometry is reapplied after config reload.
+        let headless_scale = if follow_client_display {
+            let monitors = crate::hyprland::monitors()?;
+            let monitor = client_display::selected_monitor(&monitors, &output_name)?;
+            client_display::require_headless(monitor)?;
+            client_display::monitor_scale(monitor)?
+        } else {
+            headless_scale
+        };
         let requested_presentation_resolution = if output.is_some() && !resolution_fixed {
             (capture_info.width, capture_info.height)
         } else {
@@ -746,6 +813,7 @@ impl HyprDisplay {
             fps,
             output,
             headless_scale,
+            follow_client_display,
             resolution_fixed,
             stop_flag,
             capture_handle: None,
@@ -755,15 +823,17 @@ impl HyprDisplay {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution,
+            idle_scale: is_managed_headless.then_some(headless_scale),
             reload_watcher: None,
         }));
 
-        if is_managed_headless {
+        let resize_output = output_resizer(!is_managed_headless, follow_client_display);
+        if is_managed_headless || follow_client_display {
             let inner_weak = Arc::downgrade(&inner);
             let watcher = config_reload::ManagedHeadlessReloadWatcher::spawn(move || {
                 reapply_managed_headless_after_reload_with(
                     &inner_weak,
-                    resize_headless_output,
+                    resize_output,
                     SharedOutputLayout::prepare_from_output_with_presentation,
                 )
             })?;
@@ -778,7 +848,14 @@ impl HyprDisplay {
             inner: Arc::clone(&inner),
             session_epoch: Arc::new(AtomicU64::new(0)),
         };
-        Ok((Self { inner }, handle, dims))
+        Ok((
+            Self {
+                inner,
+                resize_output,
+            },
+            handle,
+            dims,
+        ))
     }
 
     async fn request_initial_size_with(
@@ -814,7 +891,7 @@ impl HyprDisplay {
                 );
             }
             let decision = initial_size_resize_decision(
-                inner.output.is_some(),
+                inner.output.is_some() && !inner.follow_client_display,
                 inner.resolution_fixed,
                 inner.resolution,
                 requested,
@@ -841,10 +918,30 @@ impl HyprDisplay {
                 applied_w = decision.width, applied_h = decision.height,
                 server_w = inner.width, server_h = inner.height, target = ?decision.target,
                 "Client requested initial size; applying presentation resize");
+            let scale = if inner.follow_client_display
+                && decision.target == ResizeTarget::ManagedHeadlessOutput
+            {
+                match client_display::normalize_scale(
+                    decision.width,
+                    decision.height,
+                    inner.headless_scale,
+                ) {
+                    Ok(scale) => scale,
+                    Err(error) => {
+                        tracing::warn!(%error, "Initial geometry has no valid compositor scale");
+                        return DesktopSize {
+                            width: inner.width,
+                            height: inner.height,
+                        };
+                    }
+                }
+            } else {
+                inner.headless_scale
+            };
             if decision.target == ResizeTarget::ManagedHeadlessOutput {
                 inner.output_size_unconfirmed = true;
             }
-            (decision, inner.output_name.clone(), inner.headless_scale)
+            (decision, inner.output_name.clone(), scale)
         };
         let lease = Arc::clone(&self.inner);
         let (decision, name, scale) = work;
@@ -874,6 +971,9 @@ impl HyprDisplay {
                     },
                 );
                 inner.pending_initial_resize = size;
+                if size.is_some() && decision.target == ResizeTarget::ManagedHeadlessOutput {
+                    inner.headless_scale = scale;
+                }
             }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::warn!(%error, "Initial resize did not commit"),
@@ -970,11 +1070,51 @@ fn apply_display_control_layout_with(
         .map(|snapshot| (snapshot.output_w, snapshot.output_h));
     let decision = display_control_resize_decision(
         &layout,
-        inner.output.is_some(),
+        inner.output.is_some() && !inner.follow_client_display,
         inner.resolution_fixed,
         inner.resolution,
         source_size,
     );
+    let scale = if inner.follow_client_display {
+        let (width, height) = if inner.resolution_fixed {
+            inner.resolution
+        } else {
+            clamp_to_h264_software_limits(requested_w, requested_h)
+        };
+        let requested_scale = desktop_scale
+            .map(|percent| f64::from(percent) / 100.0)
+            .unwrap_or(inner.headless_scale);
+        match client_display::normalize_scale(width, height, requested_scale) {
+            Ok(scale) => {
+                if (requested_scale - scale).abs() >= 0.00001 {
+                    tracing::info!(
+                        requested_scale,
+                        applied_scale = scale,
+                        width,
+                        height,
+                        "Normalized client DPI to nearest valid Hyprland fractional scale"
+                    );
+                }
+                scale
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Ignoring unsupported client DPI");
+                return;
+            }
+        }
+    } else {
+        inner.headless_scale
+    };
+    // A DPI-only layout still mutates the compositor and refreshes input.
+    let decision = decision.or_else(|| {
+        (inner.follow_client_display && (scale - inner.headless_scale).abs() >= 0.00001).then_some(
+            ResizeDecision {
+                target: ResizeTarget::ManagedHeadlessOutput,
+                width: inner.resolution.0,
+                height: inner.resolution.1,
+            },
+        )
+    });
     let Some(decision) = reconcile_resize_decision(&inner, decision) else {
         tracing::trace!(
             resolution_fixed = inner.resolution_fixed,
@@ -1017,9 +1157,10 @@ fn apply_display_control_layout_with(
                 "Client requested resize via DisplayControl"
             );
 
-            if let Some(desktop_size) = apply_resize_decision_with(
+            if let Some(desktop_size) = apply_resize_decision_at_scale_with(
                 &mut inner,
                 decision,
+                scale,
                 &mut resize_headless,
                 &mut refresh_layout,
             ) {
@@ -1131,9 +1272,10 @@ impl RdpServerDisplay for HyprDisplay {
     }
 
     async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        let resize_output = self.resize_output;
         self.request_initial_size_with(
             client_size,
-            |name, width, height, scale| resize_headless_output(&name, width, height, scale),
+            move |name, width, height, scale| resize_output(&name, width, height, scale),
             SharedOutputLayout::prepare_from_output_with_presentation,
         )
         .await
@@ -1142,7 +1284,7 @@ impl RdpServerDisplay for HyprDisplay {
     fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
         self.request_layout_dispatch(
             layout,
-            resize_headless_output,
+            self.resize_output,
             SharedOutputLayout::update_from_output_with_presentation,
         );
     }
@@ -1388,6 +1530,7 @@ mod output_downscaling {
             fps: 30,
             output: Some("DP-1".into()),
             headless_scale: 1.0,
+            follow_client_display: false,
             resolution_fixed: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
             capture_handle: None,
@@ -1397,12 +1540,14 @@ mod output_downscaling {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution: None,
+            idle_scale: None,
             reload_watcher: None,
         };
 
         (
             HyprDisplay {
                 inner: Arc::new(Mutex::new(inner)),
+                resize_output: resize_headless_output,
             },
             rx,
             shared,
@@ -1939,6 +2084,156 @@ mod managed_headless_resize {
             .unwrap()
     }
 
+    fn primary_with_dpi(width: u32, height: u32, dpi: u32) -> DisplayControlMonitorLayout {
+        use ironrdp_displaycontrol::pdu::DeviceScaleFactor;
+        DisplayControlMonitorLayout::new(&[MonitorLayoutEntry::new_primary(width, height)
+            .unwrap()
+            .with_desktop_scale_factor(dpi)
+            .unwrap()
+            .with_device_scale_factor(DeviceScaleFactor::Scale140Percent)])
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_headless_opt_in_follows_client_pixels_and_desktop_dpi() {
+        let (mut display, mut rx) = headless_display_for_callback_test((1920, 1080));
+        {
+            let mut inner = display.inner.blocking_lock();
+            inner.output = Some("native-rdp".into());
+            inner.output_name = "native-rdp".into();
+            inner.follow_client_display = true;
+            inner.idle_resolution = None;
+        }
+        let mut applied = None;
+        display.request_layout_with(
+            primary_with_dpi(2560, 1600, 175),
+            |name, width, height, scale| {
+                applied = Some((name.to_owned(), width, height, scale));
+                Ok(())
+            },
+            refresh_headless_layout_for_test,
+        );
+        assert_eq!(applied, Some(("native-rdp".into(), 2560, 1600, 5.0 / 3.0)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DisplayUpdate::Resize(DesktopSize {
+                width: 2560,
+                height: 1600
+            }))
+        ));
+        let inner = display.inner.blocking_lock();
+        assert_eq!(inner.resolution, (2560, 1600));
+        assert_eq!(inner.headless_scale, 5.0 / 3.0);
+        assert!(inner.headless_guard.is_none());
+        assert!(inner.idle_resolution.is_none());
+        assert!(inner.reload_watcher.is_none());
+        let snapshot = inner.output_layout.snapshot().unwrap();
+        assert_eq!((snapshot.output_w, snapshot.output_h), (2560, 1600));
+    }
+
+    #[test]
+    fn explicit_output_without_opt_in_keeps_source_fixed_and_ignores_dpi() {
+        let (mut display, mut rx) = headless_display_for_callback_test((2560, 1600));
+        display.inner.blocking_lock().output = Some("native-rdp".into());
+        display.request_layout_with(
+            primary_with_dpi(2560, 1600, 175),
+            |_, _, _, _| panic!("default explicit-output policy must not mutate the output"),
+            |_, _, _| panic!("same presentation and ignored DPI must be a no-op"),
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(display.inner.blocking_lock().headless_scale, 1.0);
+    }
+
+    #[test]
+    fn dpi_only_event_refreshes_layout_and_deduplicates_effective_scale() {
+        let (mut display, mut rx) = headless_display_for_callback_test((2560, 1600));
+        display.inner.blocking_lock().follow_client_display = true;
+        let mut refreshes = 0;
+        display.request_layout_with(
+            primary_with_dpi(2560, 1600, 175),
+            |_, width, height, scale| {
+                assert_eq!((width, height), (2560, 1600));
+                assert_eq!(scale, 5.0 / 3.0);
+                Ok(())
+            },
+            |layout, name, size| {
+                refreshes += 1;
+                refresh_headless_layout_for_test(layout, name, size)
+            },
+        );
+        assert_eq!(refreshes, 1);
+        assert!(matches!(rx.try_recv(), Ok(DisplayUpdate::Resize(_))));
+        display.request_layout_with(
+            primary_with_dpi(2560, 1600, 175),
+            |_, _, _, _| panic!("normalized DPI echo must not resize again"),
+            |_, _, _| panic!("normalized DPI echo must not refresh again"),
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn client_geometry_failure_does_not_publish_pixels_or_dpi() {
+        for fail_resize in [true, false] {
+            let (mut display, mut rx) = headless_display_for_callback_test((1920, 1080));
+            display.inner.blocking_lock().follow_client_display = true;
+            display.request_layout_with(
+                primary_with_dpi(2560, 1600, 175),
+                |_, _, _, _| {
+                    if fail_resize {
+                        anyhow::bail!("compositor geometry was not confirmed");
+                    }
+                    Ok(())
+                },
+                |_, _, _| {
+                    assert!(!fail_resize, "unconfirmed geometry must not refresh input");
+                    anyhow::bail!("input layout preparation failed")
+                },
+            );
+            assert!(rx.try_recv().is_err());
+            let inner = display.inner.blocking_lock();
+            assert_eq!(inner.resolution, (1920, 1080));
+            assert_eq!(inner.headless_scale, 1.0);
+            assert!(inner.output_size_unconfirmed);
+            let snapshot = inner.output_layout.snapshot().unwrap();
+            assert_eq!((snapshot.output_w, snapshot.output_h), (1920, 1080));
+            assert!(reconcile_resize_decision(&inner, None).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_headless_initial_size_is_not_capped_to_old_source() {
+        let (mut display, _rx) = headless_display_for_callback_test((1920, 1080));
+        {
+            let mut inner = display.inner.lock().await;
+            inner.output = Some("native-rdp".into());
+            inner.follow_client_display = true;
+            inner.idle_resolution = None;
+        }
+        let size = display
+            .request_initial_size_with(
+                DesktopSize {
+                    width: 2560,
+                    height: 1600,
+                },
+                |_, width, height, scale| {
+                    assert_eq!((width, height, scale), (2560, 1600, 1.0));
+                    Ok(())
+                },
+                prepare_headless_layout_for_test,
+            )
+            .await;
+        assert_eq!(
+            size,
+            DesktopSize {
+                width: 2560,
+                height: 1600
+            }
+        );
+        let inner = display.inner.lock().await;
+        assert_eq!(inner.resolution, (2560, 1600));
+        assert!(!inner.output_size_unconfirmed);
+    }
+
     fn headless_inner_for_resize_test_with_tx(
         resolution: (u32, u32),
         tx: DisplayUpdateSender,
@@ -1973,6 +2268,7 @@ mod managed_headless_resize {
             fps: 30,
             output: None,
             headless_scale: 1.0,
+            follow_client_display: false,
             resolution_fixed: false,
             stop_flag: Arc::new(AtomicBool::new(false)),
             capture_handle: None,
@@ -1982,6 +2278,7 @@ mod managed_headless_resize {
             closed: false,
             output_size_unconfirmed: false,
             idle_resolution: Some(resolution),
+            idle_scale: None,
             reload_watcher: None,
         }
     }
@@ -2007,6 +2304,7 @@ mod managed_headless_resize {
         (
             HyprDisplay {
                 inner: Arc::new(Mutex::new(inner)),
+                resize_output: resize_headless_output,
             },
             rx,
         )
@@ -2093,6 +2391,56 @@ mod managed_headless_resize {
             .presentation_geometry
             .presentation();
         (presentation.width, presentation.height)
+    }
+
+    #[tokio::test]
+    async fn managed_dpi_only_session_restores_startup_scale() {
+        let (handle, mut rx) = headless_handle_after_session((2560, 1600), (2560, 1600), 5.0 / 3.0);
+        {
+            let mut inner = handle.inner.lock().await;
+            inner.follow_client_display = true;
+            inner.idle_scale = Some(1.0);
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let resized = Arc::clone(&called);
+        handle
+            .restore_after_session_with(
+                ended_session(&handle),
+                move |name, width, height, scale| {
+                    assert_eq!(
+                        (name, width, height, scale),
+                        ("HEADLESS-1", 2560, 1600, 1.0)
+                    );
+                    resized.store(true, Ordering::Release);
+                    Ok(())
+                },
+                refresh_headless_layout_for_test,
+            )
+            .await;
+        assert!(called.load(Ordering::Acquire));
+        assert_eq!(handle.inner.lock().await.headless_scale, 1.0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_following_headless_is_not_restored_after_disconnect() {
+        let (handle, _rx) = headless_handle_after_session((1920, 1080), (2560, 1600), 5.0 / 3.0);
+        {
+            let mut inner = handle.inner.lock().await;
+            inner.output = Some("native-rdp".into());
+            inner.follow_client_display = true;
+            inner.idle_resolution = None;
+        }
+        handle
+            .restore_after_session_with(
+                ended_session(&handle),
+                |_, _, _, _| panic!("externally owned output must not be restored"),
+                |_, _, _| panic!("no external layout restoration"),
+            )
+            .await;
+        let inner = handle.inner.lock().await;
+        assert_eq!(inner.resolution, (2560, 1600));
+        assert_eq!(inner.headless_scale, 5.0 / 3.0);
     }
 
     #[tokio::test]
@@ -2576,6 +2924,7 @@ mod managed_headless_resize {
                 assert_eq!(shared.get_surface_size(), (1920, 1080));
                 let mut replacement = HyprDisplay {
                     inner: Arc::clone(&inner),
+                    resize_output: resize_headless_output,
                 };
                 let new_external = Arc::clone(&external);
                 let called = Arc::new(AtomicBool::new(false));
@@ -2691,6 +3040,7 @@ mod managed_headless_resize {
             .unwrap();
         let mut display = HyprDisplay {
             inner: Arc::clone(&inner),
+            resize_output: resize_headless_output,
         };
         display
             .request_initial_size_with(
@@ -2780,6 +3130,7 @@ mod managed_headless_resize {
         let _ = task.await;
         let mut next = HyprDisplay {
             inner: Arc::clone(&inner),
+            resize_output: resize_headless_output,
         };
         {
             let mut updates = Box::pin(next.start_capture_updates());
@@ -3060,6 +3411,31 @@ mod managed_headless_resize {
             ),
             None
         );
+    }
+
+    #[test]
+    fn explicit_followed_headless_recovers_client_geometry_after_config_reload() {
+        let (tx, mut rx) = display_update_channel();
+        let mut inner = headless_inner_for_resize_test_with_tx((2560, 1600), tx);
+        inner.output = Some(inner.output_name.clone());
+        inner.follow_client_display = true;
+        inner.headless_scale = 5.0 / 3.0;
+        inner
+            .output_layout
+            .update_snapshot_for_test("HEADLESS-1", 1920, 1080, 1920, 1080, 0, 0, (2560, 1600))
+            .unwrap();
+        let inner = Arc::new(Mutex::new(inner));
+        reapply_managed_headless_after_reload_with(
+            &Arc::downgrade(&inner),
+            |_name, _width, _height, _scale| Ok(()),
+            prepare_headless_layout_for_test,
+        );
+        let locked = inner.blocking_lock();
+        let snapshot = locked.output_layout.snapshot().unwrap();
+        assert_eq!((snapshot.output_w, snapshot.output_h), (2560, 1600));
+        assert!(snapshot.presentation_geometry.is_identity());
+        assert!(!locked.output_size_unconfirmed);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

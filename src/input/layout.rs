@@ -8,8 +8,10 @@ use crate::display::geometry::{PresentationGeometry, Size};
 #[derive(Clone, Debug)]
 pub(crate) struct OutputLayoutSnapshot {
     pub(crate) output_name: String,
+    /// Capture pixel dimensions, not the scaled compositor logical size.
     pub(crate) output_w: u32,
     pub(crate) output_h: u32,
+    /// Compositor logical bounds; not used by the output-bound virtual pointer.
     pub(crate) layout_extent_w: u32,
     pub(crate) layout_extent_h: u32,
     pub(crate) output_offset_x: u32,
@@ -239,9 +241,7 @@ impl SharedOutputLayout {
     }
 }
 
-/// Query Hyprland monitor layout to compute coordinate mapping.
-/// Returns (layout_total_w, layout_total_h, output_offset_x, output_offset_y)
-/// Returns (output_w, output_h, layout_total_w, layout_total_h, output_offset_x, output_offset_y)
+/// Capture pixel dimensions and compositor logical layout bounds and offsets.
 fn query_layout(output_name: &str) -> Result<(u32, u32, u32, u32, u32, u32)> {
     let monitors_val = crate::hyprland::monitors()?;
     layout_from_monitors(&monitors_val, output_name)
@@ -296,10 +296,24 @@ fn layout_from_monitors(
             );
             continue;
         }
+        let w = u32::try_from(w).context("output width is out of range")?;
+        let h = u32::try_from(h).context("output height is out of range")?;
+        let scale = match m.get("scale") {
+            None => 1.0,
+            Some(value) => value.as_f64().context("monitor has invalid 'scale'")?,
+        };
+        let logical_w = logical_dimension(w, scale)?;
+        let logical_h = logical_dimension(h, scale)?;
         min_x = min_x.min(x);
         min_y = min_y.min(y);
-        max_x = max_x.max(x + w);
-        max_y = max_y.max(y + h);
+        max_x = max_x.max(
+            x.checked_add(i64::from(logical_w))
+                .context("monitor x bound is out of range")?,
+        );
+        max_y = max_y.max(
+            y.checked_add(i64::from(logical_h))
+                .context("monitor y bound is out of range")?,
+        );
 
         if name == output_name {
             target = Some((x, y, w, h));
@@ -308,28 +322,131 @@ fn layout_from_monitors(
 
     let (target_x, target_y, target_w, target_h) =
         target.context(format!("output '{}' not found", output_name))?;
-    let layout_w = u32::try_from(max_x - min_x).context("layout width is out of range")?;
-    let layout_h = u32::try_from(max_y - min_y).context("layout height is out of range")?;
+    let layout_w = u32::try_from(max_x.checked_sub(min_x).context("layout width overflow")?)
+        .context("layout width is out of range")?;
+    let layout_h = u32::try_from(max_y.checked_sub(min_y).context("layout height overflow")?)
+        .context("layout height is out of range")?;
     if layout_w == 0 || layout_h == 0 {
         bail!("invalid layout bounds: {}x{}", layout_w, layout_h);
     }
-    let offset_x = u32::try_from(target_x - min_x).context("output x offset is out of range")?;
-    let offset_y = u32::try_from(target_y - min_y).context("output y offset is out of range")?;
+    let offset_x = u32::try_from(
+        target_x
+            .checked_sub(min_x)
+            .context("output x offset overflow")?,
+    )
+    .context("output x offset is out of range")?;
+    let offset_y = u32::try_from(
+        target_y
+            .checked_sub(min_y)
+            .context("output y offset overflow")?,
+    )
+    .context("output y offset is out of range")?;
 
-    Ok((
-        u32::try_from(target_w).context("output width is out of range")?,
-        u32::try_from(target_h).context("output height is out of range")?,
-        layout_w,
-        layout_h,
-        offset_x,
-        offset_y,
-    ))
+    Ok((target_w, target_h, layout_w, layout_h, offset_x, offset_y))
+}
+
+/// Hyprland rounds each scaled monitor size to compositor logical coordinates.
+fn logical_dimension(pixels: u32, scale: f64) -> Result<u32> {
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!("monitor has invalid scale: {}", scale);
+    }
+    let logical = (f64::from(pixels) / scale).round();
+    if !logical.is_finite() || logical < 1.0 || logical > f64::from(u32::MAX) {
+        bail!("monitor has invalid scaled dimension: {pixels}/{scale}");
+    }
+    Ok(logical as u32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fractional_scale_bounds_keep_capture_pixels_at_positive_output_offset() {
+        let monitors = json!([
+            { "name": "DP-3", "x": 0, "y": 0, "width": 3840, "height": 1080, "scale": 1.0 },
+            { "name": "HDMI-A-1", "x": 3840, "y": 0, "width": 1664, "height": 1080, "scale": 1.0 },
+            { "name": "native-rdp", "x": 5504, "y": 0, "width": 2560, "height": 1600, "scale": 1.75 }
+        ]);
+
+        assert_eq!(
+            layout_from_monitors(&monitors, "native-rdp").unwrap(),
+            (2560, 1600, 6967, 1080, 5504, 0)
+        );
+    }
+
+    #[test]
+    fn fractional_scale_bounds_preserve_mixed_negative_offsets() {
+        let monitors = json!([
+            { "name": "DP-3", "x": -3383, "y": -180, "width": 1920, "height": 1080, "scale": 1.0 },
+            { "name": "HDMI-A-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0 },
+            { "name": "native-rdp", "x": -1463, "y": -914, "width": 2560, "height": 1600, "scale": 1.75 }
+        ]);
+
+        assert_eq!(
+            layout_from_monitors(&monitors, "native-rdp").unwrap(),
+            (2560, 1600, 5303, 1994, 1920, 0)
+        );
+    }
+
+    #[test]
+    fn parser_rejects_invalid_scale_instead_of_publishing_bad_layout() {
+        for scale in [json!(0), json!(-1), json!("1.75"), Value::Null] {
+            let monitors = json!([
+                { "name": "native-rdp", "x": 0, "y": 0, "width": 2560, "height": 1600, "scale": scale }
+            ]);
+            assert!(layout_from_monitors(&monitors, "native-rdp").is_err());
+        }
+        for scale in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        ] {
+            assert!(logical_dimension(2560, scale).is_err());
+        }
+    }
+
+    #[test]
+    fn scale_only_update_refreshes_logical_bounds_without_changing_capture_geometry() {
+        let mut monitors = json!([
+            { "name": "DP-3", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0 },
+            { "name": "native-rdp", "x": 5504, "y": 0, "width": 2560, "height": 1600, "scale": 1.0 }
+        ]);
+        let layout = SharedOutputLayout::new();
+        let publish = |monitors: &Value| {
+            let (w, h, total_w, total_h, x, y) =
+                layout_from_monitors(monitors, "native-rdp").unwrap();
+            layout.apply_prepared(
+                SharedOutputLayout::prepare_snapshot_for_test(
+                    "native-rdp",
+                    w,
+                    h,
+                    total_w,
+                    total_h,
+                    x,
+                    y,
+                    (2560, 1600),
+                )
+                .unwrap(),
+            );
+        };
+        publish(&monitors);
+        let before = layout.snapshot().unwrap();
+        assert_eq!(
+            (before.layout_extent_w, before.layout_extent_h),
+            (8064, 1600)
+        );
+
+        monitors[1]["scale"] = json!(1.75);
+        publish(&monitors);
+        let after = layout.snapshot().unwrap();
+        assert_eq!((after.layout_extent_w, after.layout_extent_h), (6967, 1080));
+        assert_eq!((after.output_w, after.output_h), (2560, 1600));
+        assert_eq!(after.presentation_geometry, before.presentation_geometry);
+    }
 
     #[test]
     fn layout_parser_preserves_negative_monitor_offsets() {

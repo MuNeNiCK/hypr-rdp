@@ -173,9 +173,9 @@ fn emit_mouse_event(
 ) -> bool {
     match event {
         MouseEvent::Move { x, y } => {
-            // Pointer is bound to the output via create_virtual_pointer_with_output,
-            // so coordinates are mapped within that output by the compositor.
-            // Use the current output dimensions as extent (updates on resize).
+            // The output binding applies its current logical size and position.
+            // Keep source pixels as the normalized extent: dividing by scale
+            // or adding global layout offsets here would apply them twice.
             let Some(layout) = layout() else {
                 return false;
             };

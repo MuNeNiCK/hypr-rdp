@@ -85,6 +85,38 @@ hypr-rdp -u user -p pass --resolution 3024x1896 --scale 2
 session, set `WAYLAND_DISPLAY`; set `HYPRLAND_INSTANCE_SIGNATURE` too if instance
 discovery is ambiguous.
 
+To let Windows DisplayControl set both the pixel resolution and desktop UI DPI
+on an **existing headless output**, opt in explicitly:
+
+```sh
+hypr-rdp -u user -p pass --output native-rdp --follow-client-display
+```
+
+`--follow-client-display` defaults to false. With it, only a compositor-confirmed
+`HEADLESS` backend with no rotation is accepted; DRM monitors, nested Wayland/X11
+outputs and unknown backends are rejected before any client-driven monitor rule
+is applied. An explicit output stays externally owned: hypr-rdp does not create,
+remove, move, or restore it on disconnect. Each resize preserves its current
+compositor position (for example `3200x0`), and commits the presentation and input
+layout only after actual width, height **and scale** match. A config-reload watcher
+reapplies the current client geometry if Hyprland's static monitor rule resets it;
+this does not transfer ownership or alter its lifecycle.
+The flag also enables client DPI on the default server-managed headless output;
+managed outputs still return to their startup geometry and scale on disconnect.
+
+The UI scale comes from `desktop_scale / 100`, never `device_scale`. DPI-only
+events are supported. Hyprland 0.57.2 requires integral logical dimensions, so an
+invalid scale is normalized using its nearest-valid search on the 1/120 scale
+grid, at most 89 steps in either direction (higher wins a tie). For example,
+`2560x1600` at Windows 175% uses actual scale `1.6666666666666667` (about 166.67%,
+logical `1536x960`), not 200%; captured and encoded pixels stay `2560x1600`.
+Normalization is logged; if no valid scale exists in that bound, the layout is
+not committed. No global invalid-scale setting is changed. Existing H.264
+dimension/even-pixel limits still apply. A configured `--resolution` continues
+to pin the pixel resolution, but opt-in client DPI can still change UI scale.
+Without this flag, explicit-output capture remains fixed-source and client DPI
+does not reconfigure a monitor.
+
 With configured username/password credentials, a new authenticated connection
 replaces the current one.
 
@@ -101,6 +133,7 @@ fps = 30
 # resolution = "1920x1080"
 # scale = 2
 # output = "DP-1"
+# follow_client_display = false # true only for a headless output
 # audio_mode = "mirror"
 # keyboard_layout_policy = "compositor"
 ```
