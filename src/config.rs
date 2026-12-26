@@ -162,6 +162,10 @@ struct Args {
     #[arg(long)]
     output: Option<String>,
 
+    /// Follow client resolution and desktop DPI on a headless output only
+    #[arg(long)]
+    follow_client_display: bool,
+
     /// Shell command to run when an authenticated session starts
     /// (without configured credentials: any established session)
     #[arg(long)]
@@ -214,6 +218,7 @@ struct ConfigFile {
     audio_mode: Option<String>,
     h264_backend: Option<String>,
     output: Option<String>,
+    follow_client_display: Option<bool>,
     on_session_start: Option<String>,
     on_session_end: Option<String>,
     file_transfer_mode: Option<String>,
@@ -273,6 +278,7 @@ pub struct RuntimeConfig {
     pub authentication: AuthConfig,
     pub resolution: (u32, u32),
     pub headless_scale: f64,
+    pub follow_client_display: bool,
     pub capture_mode: CaptureMode,
     pub bitrate: u32,
     pub quality: u8,
@@ -473,6 +479,8 @@ impl RuntimeConfig {
         let audio_mode = resolve_audio_mode(args.audio_mode, config.audio_mode)?;
         let h264_backend = resolve_h264_backend_policy(args.h264_backend, config.h264_backend)?;
         let output = args.output.or(config.output);
+        let follow_client_display =
+            args.follow_client_display || config.follow_client_display.unwrap_or(false);
         let on_session_start = args.on_session_start.or(config.on_session_start);
         let on_session_end = args.on_session_end.or(config.on_session_end);
         let file_transfer_max_chunk_bytes = args
@@ -508,6 +516,7 @@ impl RuntimeConfig {
             authentication,
             resolution,
             headless_scale,
+            follow_client_display,
             capture_mode,
             bitrate,
             quality,
@@ -783,6 +792,23 @@ mod tests {
         let args = Args::try_parse_from(["hypr-rdp", "--scale", "1.5"]).unwrap();
 
         assert_eq!(args.scale, Some(1.5));
+    }
+
+    #[test]
+    fn follow_client_display_is_opt_in_for_cli_and_config() {
+        assert!(
+            !Args::try_parse_from(["hypr-rdp"])
+                .unwrap()
+                .follow_client_display
+        );
+        assert!(
+            Args::try_parse_from(["hypr-rdp", "--follow-client-display"])
+                .unwrap()
+                .follow_client_display
+        );
+        let config: ConfigFile = toml::from_str("follow_client_display = true").unwrap();
+        assert_eq!(config.follow_client_display, Some(true));
+        assert_eq!(ConfigFile::default().follow_client_display, None);
     }
 
     fn warnings(authentication: &AuthConfig, bind: &str) -> Vec<StartupWarning> {
