@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Added opt-in native RDPDR client-drive mounts through FUSE, separate from clipboard transfers. `drive_mode` defaults to `off`; `read-only` and `read-write` expose private per-session mounts under `drive_mount_dir` (default `$HOME/RDP-Drives`).
+- Added acknowledged file I/O and metadata operations, Unicode directories, 64-bit offsets, bounded request/handle/mount resources, and invalidation on device removal, disconnect, replacement, and channel reinitialization. Unsupported durability, append, and POSIX operations return explicit errors.
+- Added real FreeRDP/FUSE interoperability checks and a native Windows `mstsc` manual verification checklist. Successful Windows interoperability remains unverified until that checklist is exercised.
+
+### Changed
+
+- Enabled the independent `drive-redirection` Cargo feature by default, while leaving runtime drive access disabled. Updated feature-matrix CI and Nix packaging.
+- Pinned IronRDP drive-request lifetime guards, complete directory-entry chain decoding, and negotiated-version notifications required for safe append.
+
 ## [0.1.11] - 2026-12-22
 
 ### Changed
@@ -183,6 +196,7 @@
 
 - Initial public release.
 
+[Unreleased]: https://github.com/MuNeNiCK/hypr-rdp/compare/v0.1.11...HEAD
 [0.1.8]: https://github.com/MuNeNiCK/hypr-rdp/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/MuNeNiCK/hypr-rdp/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/MuNeNiCK/hypr-rdp/compare/v0.1.5...v0.1.6

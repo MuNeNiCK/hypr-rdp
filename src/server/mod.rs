@@ -19,6 +19,8 @@ use crate::egfx::{EgfxShared, HyprGfxFactory};
 use crate::input::{HyprInputHandler, RdpInputSessionSink, SharedOutputLayout};
 
 pub(crate) mod auth;
+#[cfg(all(test, feature = "drive-redirection"))]
+mod drive_connection_tests;
 #[cfg(test)]
 mod session_hook_connection_tests;
 mod session_hooks;
@@ -60,9 +62,12 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
         on_session_start,
         on_session_end,
         file_transfer_mode,
+        drive_mode,
+        drive_mount_dir,
         file_transfer_max_chunk_bytes,
         file_transfer_max_entries,
     } = config;
+    let rdpdr_factory = crate::drives::factory(drive_mode, drive_mount_dir)?;
 
     let egfx_shared = Arc::new(EgfxShared::with_codec_policy(
         max_frames_in_flight,
@@ -101,7 +106,8 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
         file_transfer_max_chunk_bytes,
         file_transfer_max_entries,
     );
-    let sound_factory = sound_factory_for_audio_mode(audio_mode);
+    let sound_factory = sound_factory_for_audio_mode(audio_mode)
+        .or_else(|| crate::drives::compatibility_sound_factory(drive_mode));
     let session_hooks =
         session_hooks_from_config(on_session_start, on_session_end, Some(hyprland_instance));
 
@@ -133,6 +139,7 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
         .with_gfx_factory(Some(Box::new(gfx_factory)))
         .with_cliprdr_factory(Some(Box::new(cliprdr_factory)))
         .with_sound_factory(sound_factory)
+        .with_rdpdr_factory(rdpdr_factory)
         .build();
 
     server.set_credentials(authentication.credentials);

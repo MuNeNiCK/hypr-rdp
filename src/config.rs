@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::audio::AudioMode;
 use crate::capture::CaptureMode;
+use crate::drives::DriveMode;
 use crate::egfx::{
     EgfxCodecPolicy, H264BackendPolicy, H264RateControl, DEFAULT_MAX_FRAMES_IN_FLIGHT,
 };
@@ -177,6 +178,14 @@ struct Args {
     #[arg(long)]
     file_transfer_mode: Option<String>,
 
+    /// Redirected client disks: "off", "read-only", or "read-write"
+    #[arg(long)]
+    drive_mode: Option<String>,
+
+    /// Private mount root for redirected disks [default: $HOME/RDP-Drives]
+    #[arg(long)]
+    drive_mount_dir: Option<PathBuf>,
+
     /// Maximum bytes accepted in one clipboard file-content range request
     #[arg(long)]
     file_transfer_max_chunk_bytes: Option<u32>,
@@ -217,6 +226,8 @@ struct ConfigFile {
     on_session_start: Option<String>,
     on_session_end: Option<String>,
     file_transfer_mode: Option<String>,
+    drive_mode: Option<String>,
+    drive_mount_dir: Option<PathBuf>,
     file_transfer_max_chunk_bytes: Option<u32>,
     file_transfer_max_entries: Option<usize>,
 }
@@ -288,6 +299,8 @@ pub struct RuntimeConfig {
     pub on_session_start: Option<String>,
     pub on_session_end: Option<String>,
     pub file_transfer_mode: FileTransferMode,
+    pub drive_mode: DriveMode,
+    pub drive_mount_dir: Option<PathBuf>,
     pub file_transfer_max_chunk_bytes: u32,
     pub file_transfer_max_entries: usize,
 }
@@ -430,6 +443,8 @@ impl RuntimeConfig {
             tracing::warn!(?requested_file_transfer_mode, ?file_transfer_mode,
                 "Client-to-server file transfer is not compiled in; disabling the unavailable direction");
         }
+        let drive_mode = resolve_drive_mode(args.drive_mode, config.drive_mode)?;
+        let drive_mount_dir = args.drive_mount_dir.or(config.drive_mount_dir);
 
         for warning in startup_warnings(&authentication, bind) {
             match warning {
@@ -523,10 +538,29 @@ impl RuntimeConfig {
             on_session_start,
             on_session_end,
             file_transfer_mode,
+            drive_mode,
+            drive_mount_dir,
             file_transfer_max_chunk_bytes,
             file_transfer_max_entries,
         })
     }
+}
+
+fn resolve_drive_mode(
+    cli_value: Option<String>,
+    config_value: Option<String>,
+) -> anyhow::Result<DriveMode> {
+    let mode = cli_value
+        .or(config_value)
+        .as_deref()
+        .unwrap_or("off")
+        .parse()?;
+    if mode != DriveMode::Off && !cfg!(feature = "drive-redirection") {
+        anyhow::bail!(
+            "drive redirection is not compiled in; rebuild with --features drive-redirection"
+        );
+    }
+    Ok(mode)
 }
 
 fn validate_file_transfer_max_entries(value: usize) -> anyhow::Result<()> {
@@ -763,6 +797,36 @@ mod tests {
     use proptest::prelude::*;
     use std::fs;
     use StartupWarning::*;
+
+    #[test]
+    fn cli_can_disable_configured_drive_write_access() {
+        assert_eq!(
+            resolve_drive_mode(Some("off".into()), Some("read-write".into())).unwrap(),
+            DriveMode::Off
+        );
+        #[cfg(feature = "drive-redirection")]
+        assert_eq!(
+            resolve_drive_mode(Some("read-only".into()), Some("read-write".into())).unwrap(),
+            DriveMode::ReadOnly
+        );
+    }
+
+    #[test]
+    fn invalid_drive_policy_is_not_silently_disabled() {
+        for value in ["", "rw", "both", "read-write ", "READ-WRITE"] {
+            assert!(resolve_drive_mode(Some(value.into()), None).is_err());
+            assert!(resolve_drive_mode(None, Some(value.into())).is_err());
+        }
+    }
+
+    #[cfg(not(feature = "drive-redirection"))]
+    #[test]
+    fn unavailable_drive_feature_rejects_enabled_policy() {
+        for value in ["read-only", "read-write"] {
+            assert!(resolve_drive_mode(Some(value.into()), None).is_err());
+            assert!(resolve_drive_mode(None, Some(value.into())).is_err());
+        }
+    }
 
     #[test]
     fn headless_scale_defaults_and_cli_overrides_config() {
