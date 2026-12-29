@@ -21,7 +21,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpipewire-0.3-dev libva-dev libxkbcommon-dev libwayland-dev libgbm-dev libpam0g-dev fuse3
+          sudo apt-get install -y libpipewire-0.3-dev libva-dev libxkbcommon-dev libwayland-dev libgbm-dev libpam0g-dev fuse3 freerdp3-x11 xvfb bindfs
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -47,10 +47,29 @@ jobs:
       - name: Test software encoding with inbound clipboard
         run: cargo test --no-default-features --features client-to-server
 
+      - name: Test software encoding with drive redirection only
+        run: cargo test --no-default-features --features drive-redirection
+
+      - name: Test both filesystem features without VA-API
+        run: cargo test --no-default-features --features client-to-server,drive-redirection
+
       - name: Copy bytes through the inbound FUSE filesystem
         run: |
           sudo modprobe fuse
           cargo test --no-default-features --features client-to-server inbound_real_mount_copy_bytes -- --ignored --test-threads=1
+
+      - name: Redirect real client drives through RDPDR
+        run: |
+          source_dir="$(mktemp -d)"
+          mount_dir="$(mktemp -d)"
+          cleanup() {
+            fusermount3 -u -z "$mount_dir" || true
+            rm -rf "$source_dir" "$mount_dir"
+          }
+          trap cleanup EXIT
+          # Keep WinPR's Linux DOS-xattr restoration bug outside the protocol test.
+          bindfs --xattr-none --no-allow-other "$source_dir" "$mount_dir"
+          HYPR_RDP_TEST_CLIENT_DIR="$mount_dir" cargo test --no-default-features --features drive-redirection real_drive_redirect_ -- --ignored --test-threads=1
 
       - name: Test generated inputs software-only
         run: PROPTEST_CASES=512 cargo test --no-default-features generated_

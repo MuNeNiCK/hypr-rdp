@@ -41,8 +41,9 @@ sudo install -Dm755 hypr-rdp /usr/local/bin/hypr-rdp
 Runtime dependencies: `libva`, `pipewire`, `libxkbcommon`, Linux-PAM,
 and `pactl` for the default audio routing mode. Hardware encoding also needs
 an appropriate VA-API driver. The software encoder uses bundled OpenH264.
-Receiving clipboard files on the desktop also needs FUSE and `fusermount3`
-(Arch: `fuse3`).
+Receiving clipboard files or mounting redirected client drives also needs FUSE
+and `fusermount3` (Arch: `fuse3`). Drive mounts honor `FUSERMOUNT_PATH`, including
+the helper supplied by the Nix wrapper.
 
 ### Build from source
 
@@ -59,6 +60,10 @@ sudo install -Dm755 target/release/hypr-rdp /usr/local/bin/hypr-rdp
 Inbound clipboard file transfer requires the `client-to-server` Cargo feature,
 enabled by default. To use software encoding with inbound transfer, build with
 `--no-default-features --features client-to-server`.
+
+Redirected client drives require the independent `drive-redirection` feature,
+also enabled by default. Software-only builds can enable either feature or both:
+`--no-default-features --features client-to-server,drive-redirection`.
 
 ## Quick start
 
@@ -103,6 +108,8 @@ fps = 30
 # output = "DP-1"
 # audio_mode = "mirror"
 # keyboard_layout_policy = "compositor"
+# drive_mode = "read-only"
+# drive_mount_dir = "/home/user/RDP-Drives"
 ```
 
 CLI arguments override the config file. Use `password_file` instead of `password`
@@ -137,6 +144,8 @@ Run `hypr-rdp --help` for all options.
 | `--file-transfer-mode` | `both`, `to-client`, `to-server`, or `off`; directions are relative to the RDP client | `both` |
 | `--file-transfer-max-entries` | Selection entry budget, including skipped entries; maximum `100000` | `10000` |
 | `--file-transfer-max-chunk-bytes` | Maximum bytes per read request | `8388608` |
+| `--drive-mode` | Redirected client drives: `off`, `read-only`, or `read-write` | `off` |
+| `--drive-mount-dir` | Private directory for per-session client-drive mounts | `$HOME/RDP-Drives` |
 
 Clipboard file transfer copies files or folders in either file manager and
 pastes them into the other; the RDP client must support clipboard file
@@ -146,6 +155,78 @@ locking, an active paste can keep reading its original selection after another
 selection is copied. Up to four replaced inbound selections are retained until
 their locks are released; older selections are cancelled at that limit. Without
 locking, wait for a transfer to finish before copying another selection.
+
+### Redirected client drives
+
+This is native RDPDR drive redirection, separate from clipboard transfers and
+`file_transfer_mode`. In Windows Remote Desktop Connection (`mstsc`), select the
+drives under **Local Resources → More → Drives**, then connect to a server started
+with `--drive-mode read-only` or `--drive-mode read-write`.
+
+The desktop sees the client's exports below
+`$HOME/RDP-Drives/session-*/drive-*` (or `drive_mount_dir`), not
+`~/thinclient_drives`. Visible entries appear only after a successful FUSE mount.
+Run the server as the desktop user, not root. The mount root must be a real,
+private directory with trusted ancestors; symlink roots and unsafe writable
+ancestors are rejected. Disabled mode creates no mount directory and advertises
+no drives; requesting enabled mode without its Cargo feature is an error.
+
+Start with read-only mode: every process running as the desktop user can access
+the selected client data while connected. Read-write mode lets those processes
+modify or delete client files. Only redirect drives you trust the remote desktop
+to access. Other local users are denied access; client permissions still apply.
+
+Supported operations include directory browsing, reads, writes, ordinary
+file-manager copies in both directions, create, rename, delete, truncate,
+timestamps, the Windows readonly attribute, and volume capacity. Files use
+independent remote handles and 64-bit offsets; UTF-16 names preserve Cyrillic
+and emoji. Owner-only modes are a projection, not Windows ACL translation.
+Creating links, ACL/xattr operations, ownership changes, and unrepresentable
+POSIX lock operations return errors. Truncating files reporting multiple hard
+links is refused; hard-link identities are not preserved. Reparse-point
+traversal is unsupported, and concurrent client-side namespace changes cannot
+be made fully POSIX-equivalent.
+
+Writes and metadata changes wait for the corresponding client response.
+`fsync`/`fdatasync` send FlushBuffers; clients without it return an error rather
+than a durability acknowledgment. Append uses the RDPDR EOF marker and requires
+client protocol minor version 0x000D or later; unsupported clients must reject
+it, never fall back to a racy query-EOF/write sequence. Locks are limited to
+operations representable by the client's mandatory byte-range locks.
+
+Disconnect, replacement, device removal, and reinitialization invalidate old
+handles and unpublish their mount entries. An open descriptor from an old
+session cannot access the next client's files. Requests, buffers, live handles,
+directory listings, and active/retired mounts have finite limits and timeouts;
+a disconnected or unresponsive client produces I/O errors, not an indefinitely
+blocked desktop operation.
+
+#### Verification
+
+The ignored `real_drive_redirect_` tests run a real FreeRDP client under Xvfb
+against an isolated local server and exercise actual FUSE mounts. They require
+`xfreerdp3`, `Xvfb`, FUSE, and no active desktop session. CI uses
+`HYPR_RDP_TEST_CLIENT_DIR` for a separate client-source filesystem, viewed through
+`bindfs --xattr-none --no-allow-other` to exclude WinPR's Linux DOS-xattr readonly
+restoration bug. Server mount roots remain on the normal temporary filesystem.
+FreeRDP versions without FlushBuffers or EOF-marker support are checked for
+explicit failure and preservation of existing data, not counted as successful
+durability or append interoperability.
+
+Native Windows `mstsc` validation remains a separate manual check; the Linux
+smoke is not evidence that it passed. Use only a temporary client test folder:
+
+- With drive mode off, verify no client-drive mounts appear.
+- In read-only mode, browse and copy Cyrillic/emoji paths; verify writes,
+  rename, delete, and truncation fail without changing the client originals.
+- In read-write mode, copy both ways and compare SHA-256, then exercise create,
+  rename, nonempty-directory errors, deletion, readonly changes, and timestamps.
+- Check a sparse file beyond 4 GiB, append alongside a client-side writer,
+  byte-range lock conflicts, and successful FlushBuffers acknowledgments.
+- Reconnect with a different export while retaining an old open descriptor;
+  verify the old descriptor fails and only the new client's data is visible.
+- Remove a redirected device and interrupt the client during I/O; verify
+  bounded errors, removal of visible entries, and a working subsequent session.
 
 ### Session hooks
 

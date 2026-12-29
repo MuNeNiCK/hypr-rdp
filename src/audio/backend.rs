@@ -180,7 +180,11 @@ impl RdpsndServerHandler for HyprSoundHandler {
         &mut self,
         common: &'a [NegotiatedFormat],
     ) -> Option<&'a NegotiatedFormat> {
-        common.first()
+        if matches!(self.audio_mode, AudioMode::Off) {
+            None
+        } else {
+            common.first()
+        }
     }
 
     fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
