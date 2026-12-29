@@ -12,6 +12,7 @@
 
 - Enabled the independent `drive-redirection` Cargo feature by default, while leaving runtime drive access disabled. Updated feature-matrix CI and Nix packaging.
 - Pinned IronRDP drive-request lifetime guards, complete directory-entry chain decoding, and negotiated-version notifications required for safe append.
+- Refreshed the IronRDP pin with workspace-lint fixes for directory-length validation and its tests; redirected-drive behavior is unchanged.
 
 ## [0.1.11] - 2026-12-22
 

@@ -17,17 +17,17 @@ drive-redirection = ["dep:fuser", "dep:ironrdp-rdpdr"]
 # VA-API hardware encoding (Intel/AMD)
 libva-sys = { version = "0.1.2", optional = true, features = ["drm"] }
 # RDP server dependencies; pinned drive-lifetime, directory-chain, and version fixes.
-ironrdp-server = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e", features = ["egfx", "helper"] }
-ironrdp-pdu = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-egfx = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-dvc = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-svc = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-cliprdr = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-rdpsnd = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-rdpdr = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e", optional = true }
-ironrdp-core = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-displaycontrol = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-graphics = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
+ironrdp-server = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960", features = ["egfx", "helper"] }
+ironrdp-pdu = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-egfx = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-dvc = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-svc = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-cliprdr = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-rdpsnd = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-rdpdr = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960", optional = true }
+ironrdp-core = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-displaycontrol = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-graphics = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
 
 # H.264 software codec compiled into the binary.
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
@@ -56,7 +56,7 @@ pam-client = { version = "0.5.0", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 
 # Clipboard image support (DIB/PNG conversion)
-ironrdp-cliprdr-format = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
+ironrdp-cliprdr-format = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
 
 # Config file
 serde = { version = "1", features = ["derive"] }
@@ -78,8 +78,8 @@ fuser = { version = "0.18", default-features = false, optional = true }
 wayland-protocols = { version = "0.32", features = ["server"] }
 wayland-server = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["server"] }
-ironrdp-connector = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
-ironrdp-tokio = { git = "https://github.com/YarikYar/IronRDP.git", rev = "5ee7944a60c373fa38d947644ea0e381d986774e" }
+ironrdp-connector = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
+ironrdp-tokio = { git = "https://github.com/YarikYar/IronRDP.git", rev = "67da579a10b83edeeae6008a63a9bc296f484960" }
 png = "0.18.1"
 proptest = "1"
 
